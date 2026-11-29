@@ -310,13 +310,34 @@
       .cell{ outline: none !important; }
       .cell .placeholder{ display: none !important; }
       .cell::after{ display:none !important; }
-      .ctx-menu { display: none !important; }
+      .ctx-menu, .suggest-list { display: none !important; }
       /* Anything drawn over the pages on screen stays off paper: an open dialog (Ctrl+P works behind
          one), the drag ghost, the focused skip link. Fixed boxes would otherwise print on every sheet. */
       .modal, .drag-ghost, .skip-link { display: none !important; }
       .deck-panel { display: none !important; }
 
       img { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    }
+
+    /* ===== Card suggestions (under the search box and the deck-list name box) ===== */
+    .suggest-list {
+      position: fixed; z-index: 40; margin: 0; padding: 4px; list-style: none; box-sizing: border-box; overflow-y: auto;
+      background: #fff; color: #111827; border: 1px solid #d1d5db; border-radius: 10px; box-shadow: 0 18px 40px rgba(15,23,42,.18);
+    }
+    .suggest-list[hidden] { display: none; }
+    .suggest-opt { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 10px; align-items: center; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+    .suggest-opt[aria-selected="true"] { background: #e0e7ff; color: #1d4ed8; }
+    .suggest-pic { width: 36px; height: 50px; object-fit: cover; border-radius: 3px; background: #e5e7eb; display: block; }
+    .suggest-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+    .suggest-name { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .suggest-type { font-size: 12px; color: #6b7280; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .suggest-opt[aria-selected="true"] .suggest-type { color: inherit; opacity: .8; }
+    :root[data-theme="dark"] .suggest-list { background: #0f172a; color: #e5e7eb; border-color: #334155; box-shadow: 0 18px 40px rgba(0,0,0,.55); }
+    :root[data-theme="dark"] .suggest-opt[aria-selected="true"] { background: rgba(59,130,246,.22); color: #bfdbfe; }
+    :root[data-theme="dark"] .suggest-pic { background: #1f2937; }
+    :root[data-theme="dark"] .suggest-type { color: #94a3b8; }
+    @media (forced-colors: active){
+      .suggest-opt[aria-selected="true"] { outline: 2px solid Highlight; outline-offset: -2px; }
     }
 
     /* ===== Context Menu ===== */
@@ -480,13 +501,17 @@
     .deck-totals { font-size: 13px; color: #4b5563; }
     .deck-empty { margin: 8px 0; font-size: 14px; color: #4b5563; }
     .deck-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
-    .deck-row { position: relative; display: grid; grid-template-columns: 1fr auto auto auto auto auto; align-items: center; gap: 6px; padding: 3px 4px; border-radius: 6px; }
+    .deck-row { position: relative; display: grid; grid-template-columns: 1fr; grid-auto-flow: column; grid-auto-columns: auto; align-items: center; gap: 4px; padding: 3px 4px; border-radius: 6px; }
     .deck-row:hover, .deck-row:focus-within { background: #eff6ff; }
     .deck-name { all: unset; cursor: pointer; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
     .deck-name:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; border-radius: 3px; }
+    /* While a row's name box is open it takes the whole row. */
+    .deck-row.editing { grid-template-columns: minmax(0, 1fr); }
+    .deck-row.editing > :not(.deck-name-input) { display: none; }
+    .deck-name-input { width: 100%; box-sizing: border-box; min-width: 0; }
     .deck-arts { font-size: 12px; color: #6b7280; }
     .deck-count { font-variant-numeric: tabular-nums; min-width: 2ch; text-align: right; font-weight: 600; }
-    .deck-row button.deck-step, .deck-row button.deck-art { padding: 2px 8px; font-size: 14px; line-height: 1.2; }
+    .deck-row button.deck-step, .deck-row button.deck-art, .deck-row button.deck-rename { padding: 2px 7px; font-size: 14px; line-height: 1.2; }
     /* Drawn by the cell's overlay (as the focus ring is): an outline would sit under the card image.
        Screen only and not in preview: these rules come after the print rules, so they must not reach paper. */
     @media screen {
@@ -1261,6 +1286,64 @@
       return item;
     }
 
+    /* ===== Names of uploads and linked pictures =====
+       An "image item" is an upload or a link to a picture that isn't Scryfall's. It keeps its own
+       picture; it can also carry the name of the card on it:
+         name        the card's name; null after the user cleared it
+         nameSource  'user' | 'drop' | 'file' | 'ocr' (who named it); unset until named or cleared
+         nameTried   true once every automatic step ran and none found a name (never retried)
+         nameClues   { fileName, description } kept until named or tried, so a retry after a reload
+                     (offline, Scryfall busy) still has them
+       All copies of one picture share a name (see imageRowItems). */
+    const IMAGE_NAME_SOURCES = ['user', 'drop', 'file', 'ocr'];
+    const IMAGE_NAME_MAX = 200;
+    const IMAGE_CLUE_MAX = 300;
+
+    function isImageItem(item){
+      if (!item || typeof item !== 'object') return false;
+      if (item.type === 'stored') return !!item.key;
+      return item.type === 'url' && typeof item.url === 'string' && !!item.url && !/^https:\/\/cards\.scryfall\.io\//i.test(item.url);
+    }
+
+    function cleanNameClues(clues){
+      if (!clues || typeof clues !== 'object') return null;
+      const out = {};
+      ['fileName', 'description'].forEach(function(k){
+        if (typeof clues[k] === 'string' && clues[k].trim()) out[k] = clues[k].trim().slice(0, IMAGE_CLUE_MAX);
+      });
+      return Object.keys(out).length ? out : null;
+    }
+
+    // The name fields of an image item, as saved (nothing for other items or an image never named).
+    function imageNameFields(item){
+      const out = {};
+      if (!isImageItem(item)) return out;
+      if (IMAGE_NAME_SOURCES.includes(item.nameSource)){
+        out.name = typeof item.name === 'string' ? item.name : null;
+        out.nameSource = item.nameSource;
+      }
+      if (item.nameTried === true) out.nameTried = true;
+      const clues = cleanNameClues(item.nameClues);
+      if (clues) out.nameClues = clues;
+      return out;
+    }
+
+    // Takes the name fields from a saved entry (or another item), ignoring anything that isn't valid.
+    function applyImageNameFields(item, from){
+      if (!isImageItem(item) || !from || typeof from !== 'object') return item;
+      if (IMAGE_NAME_SOURCES.includes(from.nameSource)){
+        const name = typeof from.name === 'string' && foldName(from.name) ? from.name.trim().slice(0, IMAGE_NAME_MAX) : null;
+        if (name || from.nameSource === 'user'){
+          item.name = name;
+          item.nameSource = from.nameSource;
+        }
+      }
+      if (from.nameTried === true) item.nameTried = true;
+      const clues = cleanNameClues(from.nameClues);
+      if (clues) item.nameClues = clues;
+      return item;
+    }
+
     async function createStoredItemFromDataUrl(dataUrl){
       const stored = await imageStore.storeDataUrl(dataUrl);
       return {
@@ -1298,14 +1381,14 @@
           const blob = await imageStore.getBlob(item.key, item.mime || null);
           const copy = await createStoredItemFromBlob(blob, item.mime || null);
           copy.copyOf = item.copyOf || item.key;
-          return copy;
+          return applyImageNameFields(copy, item);
         }catch(err){
           console.error('Failed to clone stored image', err);
           return null;
         }
       }
       if (item.type === 'url' && item.url){
-        return createUrlItem(item.url, item);
+        return applyImageNameFields(createUrlItem(item.url, item), item);
       }
       if (item.url){
         return createUrlItem(item.url);
@@ -2151,13 +2234,122 @@
       return false;
     }
 
+    /* ===== What a drop or paste says about the picture =====
+       A dragged web picture comes with its address (text/uri-list), and often the page's own markup
+       (text/html), which holds the picture's description. Both are read before anything is awaited:
+       a DataTransfer empties once the event handler returns. */
+
+    // The first https address in the transfer (links, plain text, the markup's <img src>) with a
+    // Scryfall card id in its path (R1), as { id, face } or null.
+    function scryfallLinkFromDataTransfer(dt){
+      if (!dt || typeof dt.getData !== 'function') return null;
+      const candidates = [];
+      try { candidates.push(...parseUriList(dt.getData('text/uri-list'))); } catch(_){ }
+      try { candidates.push(...parseUriList(dt.getData('text/plain'))); } catch(_){ }
+      try { candidates.push(...imageSourcesFromHtml(dt.getData('text/html'))); } catch(_){ }
+      for (const text of candidates){
+        if (!/^https:\/\//i.test(text)) continue;
+        const found = scryfallIdFromImageUrl(text);
+        if (found) return found;
+      }
+      return null;
+    }
+
+    function htmlImages(html){
+      if (typeof html !== 'string' || !html) return [];
+      try {
+        return Array.from(new DOMParser().parseFromString(html, 'text/html').querySelectorAll('img'));
+      } catch(_){ return []; }
+    }
+
+    function imageSourcesFromHtml(html){
+      return htmlImages(html).map(function(img){ return (img.getAttribute('src') || '').trim(); }).filter(Boolean);
+    }
+
+    // What the page called the picture: the first non-empty alt (or else title) of an <img>.
+    function imageDescriptionFromHtml(html){
+      for (const img of htmlImages(html)){
+        const text = (img.getAttribute('alt') || '').trim() || (img.getAttribute('title') || '').trim();
+        if (text) return text.slice(0, IMAGE_CLUE_MAX);
+      }
+      return null;
+    }
+
+    function readTransferClues(dt){
+      let description = null;
+      try { description = dt && typeof dt.getData === 'function' ? imageDescriptionFromHtml(dt.getData('text/html')) : null; } catch(_){ }
+      return { link: scryfallLinkFromDataTransfer(dt), description: description };
+    }
+
+    // The card a Scryfall picture link names, placed as Scryfall's own PNG of that face (D7), named.
+    // Returns how many were placed: 0 when Scryfall has no such card or couldn't be asked, so the
+    // caller carries on with what the drop holds.
+    async function placeScryfallLink(link, placement){
+      let card;
+      try { card = await lookupCardById(link.id); }
+      catch(err){ console.warn('Scryfall card lookup for a dropped link failed', err); return 0; }
+      if (!card) return 0;
+      const images = makeCardImages(card);
+      if (link.face === 'back'){
+        if (!images.back) return 0;
+        return await addImageSrcToNextCell(images.back, { name: images.name, back: null, set: images.set, collectorNumber: images.collectorNumber }, placement) ? 1 : 0;
+      }
+      if (!images.front) return 0;
+      return await addImageSrcToNextCell(images.front, images, placement) ? 1 : 0;
+    }
+
+    // Places what a drop or paste carries. A picture whose link names a Scryfall card is placed as that card
+    // (once however many links name it); every other picture of the transfer is placed as it came, in order.
+    // `clues` comes from readTransferClues, read before the first await.
+    async function placeTransfer(files, urls, clues, placement){
+      const options = { description: clues ? clues.description : null };
+      const link = clues && clues.link ? clues.link : null;
+      if (files.length){
+        // The link in the page's markup can only be told to belong to a file when the file is the whole transfer.
+        if (link && files.length === 1){
+          const placed = await placeScryfallLink(link, placement);
+          if (placed) return placed;
+        }
+        return handleFiles(files, placement, options);
+      }
+      const keyOf = function(l){ return l.id + '/' + l.face; };
+      const seen = new Set();
+      const entries = [];   // in order: { link, url } for a Scryfall card, { url } for any other picture
+      urls.forEach(function(url){
+        const found = /^https:\/\//i.test(url) ? scryfallIdFromImageUrl(url) : null;
+        if (!found) entries.push({ url: url });
+        else if (!seen.has(keyOf(found))){ seen.add(keyOf(found)); entries.push({ link: found, url: url }); }
+      });
+      // A single picture that only the page's markup knows as a Scryfall card (or a lone link to another
+      // address for the same picture) is that card too.
+      if (link && !seen.has(keyOf(link)) && urls.length <= 1 && !entries.some(function(e){ return e.link; })){
+        entries.length = 0;
+        entries.push({ link: link, url: urls[0] || null });
+      }
+      const alone = entries.length === 1 ? options : { description: null };
+      let placed = 0, run = [];
+      const flush = async function(){
+        if (!run.length) return;
+        const batch = run; run = [];
+        placed += await handleImageUrls(batch, placement, alone);
+      };
+      for (const entry of entries){
+        if (!entry.link){ run.push(entry.url); continue; }
+        await flush();
+        const n = await placeScryfallLink(entry.link, placement);
+        if (n) placed += n;
+        else if (entry.url) run.push(entry.url);   // Scryfall could not give the card: the link as it came
+      }
+      await flush();
+      return placed;
+    }
+
     async function processDroppedImageData(dt, placement){
       if (!dt) return 0;
       const files = dt.files ? filterImageFiles(dt.files) : [];
-      if (files.length) return handleFiles(files, placement);
-      const urls = extractUrlsFromDataTransfer(dt);
-      if (urls.length) return handleImageUrls(urls, placement);
-      return 0;
+      const urls = files.length ? [] : extractUrlsFromDataTransfer(dt);
+      const clues = readTransferClues(dt);
+      return placeTransfer(files, urls, clues, placement);
     }
 
     // anchor: cellAnchor(...), pageAnchor(...) or null
@@ -2926,28 +3118,24 @@
         const anchor = resolved && resolved.model ? cellAnchor(resolved.model, resolved.index) : null;
 
         if(clipboardData){
+          // Everything is read before the first await: the clipboard empties once this handler returns.
           const files = collectImageFilesFromClipboardData(clipboardData);
-          if(files.length){
-            e.preventDefault();
-            e.stopImmediatePropagation();
-            const placement = createPlacement(anchor);
-            const placed = await handleFiles(files, placement);
-            setStatus(placed ? (placed === 1 ? 'Pasted image from clipboard' : `Pasted ${placed} images from clipboard`) + describePlacedPages(placement.pagesUsed) : 'Clipboard does not contain image data');
-            return;
-          }
-
-          let urls = clipboardData.getData ? parseUriList(clipboardData.getData('text/uri-list')) : [];
-          if(!urls.length && clipboardData.getData){
-            const plain = clipboardData.getData('text/plain');
-            if(isProbablyImageUrl(plain)){
-              urls = [plain.trim()];
+          let urls = [];
+          if(!files.length){
+            urls = clipboardData.getData ? parseUriList(clipboardData.getData('text/uri-list')) : [];
+            if(!urls.length && clipboardData.getData){
+              const plain = clipboardData.getData('text/plain');
+              if(isProbablyImageUrl(plain)){
+                urls = [plain.trim()];
+              }
             }
           }
-          if(urls.length){
+          const clues = readTransferClues(clipboardData);
+          if(files.length || urls.length || clues.link){
             e.preventDefault();
             e.stopImmediatePropagation();
             const placement = createPlacement(anchor);
-            const placed = await handleImageUrls(urls, placement);
+            const placed = await placeTransfer(files, urls, clues, placement);
             setStatus(placed ? (placed === 1 ? 'Pasted image from clipboard' : `Pasted ${placed} images from clipboard`) + describePlacedPages(placement.pagesUsed) : 'Clipboard does not contain image data');
             return;
           }
@@ -3106,19 +3294,34 @@
       return p === -1 ? null : { from: { page: p, index: 0 } };
     }
 
+    // Puts a picture in the next cell and starts naming it in the background (R5), with what we know
+    // about it: the file's name, and the page's description when the transfer held a single picture.
+    // The clues are saved with the item at once, so a reload before the naming ran loses nothing.
+    function placeImageAndName(placement, item, clues){
+      const clean = cleanNameClues(clues);
+      if (clean && isImageItem(item)) item.nameClues = clean;
+      const slot = placement.put(item);
+      if (slot && isImageItem(item)){
+        autoNameImage(item, clean).catch(function(err){ console.warn('Naming a picture failed', err); });
+      }
+      return slot;
+    }
+
     // Adds image files through `placement` (default: next free cells from page 1). Returns how
-    // many were placed; placement.pagesUsed says where.
-    async function handleFiles(fileList, placement){
+    // many were placed; placement.pagesUsed says where. options.description: what the page called the
+    // picture (used only when exactly one file was added).
+    async function handleFiles(fileList, placement, options){
       const files = filterImageFiles(fileList);
       if(!files.length) return 0;
       await imageStoreReady;
       placement = placement || createPlacement();
+      const description = files.length === 1 && options && options.description ? options.description : null;
       let placed = 0;
-      await processImageFilesInBatches(files, async (_, dataUrl) => {
+      await processImageFilesInBatches(files, async (file, dataUrl) => {
         try{
           const item = await createStoredItemFromDataUrl(dataUrl);
           if(!item) return;
-          placement.put(item);
+          placeImageAndName(placement, item, { fileName: file && file.name, description: description });
           placed++;
         }catch(err){
           console.error('Failed to store added image', err);
@@ -3127,18 +3330,19 @@
       return placed;
     }
 
-    async function handleImageUrls(urlList, placement){
+    async function handleImageUrls(urlList, placement, options){
       const urls = Array.from(urlList || []).map(function(u){
         return typeof u === 'string' ? u.trim() : '';
       }).filter(isProbablyImageUrl);
       if(!urls.length) return 0;
       placement = placement || createPlacement();
+      const description = urls.length === 1 && options && options.description ? options.description : null;
       let placed = 0;
       for (const src of urls){
         try{
           const item = await createItemFromSrc(src);
           if(!item) continue;
-          placement.put(item);
+          placeImageAndName(placement, item, { description: description });
           placed++;
         }catch(err){
           console.error('Failed to handle image URL', err);
@@ -3351,7 +3555,8 @@
       const tag = (e.target && e.target.tagName) || '';
       const typing = /INPUT|TEXTAREA|SELECT/.test(tag);
       if(typing){
-        if(e.key==='Enter' && e.target===cardSearch){ e.preventDefault(); addCardBtn.click(); }
+        // A highlighted suggestion was already added by the suggestion list (it prevents the default).
+        if(e.key==='Enter' && e.target===cardSearch && !e.defaultPrevented){ e.preventDefault(); addCardBtn.click(); }
         return;
       }
 
@@ -3648,9 +3853,18 @@
 
     function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
 
-    async function sendScryfallRequest(url, init){
+    // A caller that may stop wanting its answer while the request waits in the queue passes `shouldSend`; it is
+    // asked when the request's turn comes and again before it is sent, and a request nobody wants is not sent.
+    function cancelledRequest(){
+      const err = new Error('The request was no longer wanted');
+      err.cancelled = true;
+      return err;
+    }
+
+    async function sendScryfallRequest(url, init, shouldSend){
       const slow = SCRYFALL_SLOW_PATH_RE.test(new URL(url).pathname);
       for (let attempt = 0; ; attempt++){
+        if (shouldSend && !shouldSend()) throw cancelledRequest();
         const readyAt = Math.max(
           scryfallPausedUntil,
           scryfallLastSentAt + scryfallLimits.minGapMs,
@@ -3658,6 +3872,7 @@
         );
         const wait = readyAt - Date.now();
         if (wait > 0) await sleep(wait);
+        if (shouldSend && !shouldSend()) throw cancelledRequest();
         scryfallLastSentAt = Date.now();
         if (slow) scryfallLastSlowSentAt = scryfallLastSentAt;
         const response = await fetch(url, Object.assign({}, init, { signal: AbortSignal.timeout(15000) }));
@@ -3671,15 +3886,15 @@
       }
     }
 
-    function scryfallFetch(url, init){
-      const result = scryfallQueue.then(function(){ return sendScryfallRequest(url, init); });
+    function scryfallFetch(url, init, shouldSend){
+      const result = scryfallQueue.then(function(){ return sendScryfallRequest(url, init, shouldSend); });
       scryfallQueue = result.catch(function(){});
       return result;
     }
 
     // null means Scryfall has no such card; anything else unexpected is an error, not "not found".
-    async function fetchScryfallJson(url){
-      const r = await scryfallFetch(url);
+    async function fetchScryfallJson(url, shouldSend){
+      const r = await scryfallFetch(url, undefined, shouldSend);
       if (r.status === 404) return null;
       if (!r.ok) throw new Error('Scryfall request failed (HTTP ' + r.status + ')');
       return r.json();
@@ -3709,6 +3924,864 @@
         return images;
       }
       return null;
+    }
+
+    /* ===== Naming uploads and linked pictures =====
+       Everything below asks Scryfall through scryfallFetch. "Named" is only ever claimed on Scryfall's
+       word: an exact card name (D9), a card id, or a name recognised from the picture and checked
+       against the card-name catalog. A step that couldn't be asked (offline, Scryfall busy) is
+       "deferred", never "no": it doesn't set nameTried, so it is tried again later. */
+
+    const SCRYFALL_UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+    const SCRYFALL_ID_URL_RE = new RegExp('/(front|back)/[0-9a-f]/[0-9a-f]/(' + SCRYFALL_UUID + ')\\.[a-z0-9]+$', 'i');
+    const SCRYFALL_UUID_RE = new RegExp(SCRYFALL_UUID, 'i');
+    const SCRYFALL_ID_ONLY_RE = new RegExp('^' + SCRYFALL_UUID + '$', 'i');
+
+    // R1. The Scryfall card id in a picture's address (any https site that reuses Scryfall's paths:
+    // /front/x/y/<id>.jpg or /back/x/y/<id>.jpg) or in a file name. { id, face } or null.
+    function scryfallIdFromImageUrl(url){
+      if (typeof url !== 'string') return null;
+      const text = url.trim();
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text) || /^(data|blob|file):/i.test(text)){
+        let parsed;
+        try { parsed = new URL(text); } catch(_){ return null; }
+        if (parsed.protocol !== 'https:') return null;
+        const m = SCRYFALL_ID_URL_RE.exec(parsed.pathname);
+        return m ? { id: m[2].toLowerCase(), face: m[1].toLowerCase() === 'back' ? 'back' : 'front' } : null;
+      }
+      const bare = SCRYFALL_UUID_RE.exec(text);
+      return bare ? { id: bare[0].toLowerCase(), face: 'front' } : null;
+    }
+
+    // R2. The full name of the card Scryfall knows under exactly this name, or null when there is
+    // none. Throws when Scryfall couldn't be asked, so "no such card" and "couldn't check" differ.
+    async function lookupCardNameExact(candidate){
+      if (typeof candidate !== 'string') return null;
+      const text = straightenQuotes(candidate).trim();
+      if (!text || text.length > 150) return null;
+      const card = await fetchScryfallJson('https://api.scryfall.com/cards/named?exact=' + encodeURIComponent(text));
+      return card && cardMatchesName(card, text) && nameOrNull(card.name) ? card.name : null;
+    }
+
+    // R3. The Scryfall card with this id, or null when there is none; throws when Scryfall couldn't be asked.
+    async function lookupCardById(id){
+      if (typeof id !== 'string' || !SCRYFALL_ID_ONLY_RE.test(id.trim())) return null;
+      return fetchScryfallJson('https://api.scryfall.com/cards/' + id.trim().toLowerCase());
+    }
+
+    // D10: what a saved picture's file name says about the card: no extension, no trailing copy number
+    // (" (2)", "-1") or set code (" [ECL]"), and "_" or "-" between words turned into spaces. Null when
+    // nothing is left. The result is only a candidate: Scryfall must know it exactly (D9).
+    function cardNameFromFileName(fileName){
+      if (typeof fileName !== 'string') return null;
+      let s = fileName.trim().replace(/^.*[\\/]/, '').replace(IMAGE_EXTENSION_RE, '');
+      for (let i = 0; i < 2; i++){
+        s = s.replace(/\s*\(\d{1,3}\)\s*$/, '').replace(/[-_]\d{1,3}$/, '').replace(/\s*[\[(][A-Za-z0-9]{2,6}[\])]\s*$/, '');
+      }
+      s = s.replace(/(\S)[_-]+(?=\S)/g, '$1 ').replace(/^[\s_-]+|[\s_-]+$/g, '').replace(/\s+/g, ' ');
+      return s ? s : null;
+    }
+
+    // Every item in the deck row of this picture (all copies of an upload; every placed link to the
+    // same picture without its query), the item itself included.
+    function imageRowItems(item){
+      const rowKey = function(it){ return it.type === 'stored' ? 's:' + (it.copyOf || it.key) : 'u:' + imageUrlKey(it.url); };
+      const out = [item];
+      if (!isImageItem(item)) return out;
+      const key = rowKey(item);
+      pages.forEach(function(m){
+        m.items.forEach(function(it){ if (it && it !== item && isImageItem(it) && rowKey(it) === key) out.push(it); });
+      });
+      return out;
+    }
+
+    // R4. Gives these pictures one name. source: 'user' | 'drop' | 'file' | 'ocr'. A name the user set is
+    // only changed by the user; null (user only) clears it and keeps automatic naming away. Returns
+    // whether the name was applied.
+    function applyImageNames(items, name, source){
+      if (!items.length || !items.every(isImageItem) || !IMAGE_NAME_SOURCES.includes(source)) return false;
+      let clean = null;
+      if (name !== null && name !== undefined){
+        if (typeof name !== 'string') return false;
+        clean = foldName(name) ? name.trim().slice(0, IMAGE_NAME_MAX) : null;
+      }
+      if (clean === null && source !== 'user') return false;
+      if (source !== 'user' && items.some(function(it){ return it.nameSource === 'user'; })) return false;
+      items.forEach(function(it){
+        it.name = clean;
+        it.nameSource = source;
+        delete it.nameClues;
+      });
+      saveState();
+      return true;
+    }
+
+    // Names a picture and all its copies.
+    function setImageName(item, name, source){
+      return isImageItem(item) && applyImageNames(imageRowItems(item), name, source);
+    }
+
+    // Names the user's own pictures in a deck row (R4, D17). A card row's Scryfall copies keep their names.
+    function setRowImageNames(row, name, source){
+      return applyImageNames(row.items.filter(isImageItem), name, source);
+    }
+
+    /* ===== Reading a card's name off its picture (text recognition) =====
+       tesseract.js (vendor/tesseract/) reads the title band of an uploaded picture; the text is matched
+       against Scryfall's card-name catalog, and a name is only used when the match is clear (D13). The
+       library is loaded the first time a picture needs reading, never at page load, and everything stays
+       on this device. Anything that stops the reading (page opened from a file, library missing, Scryfall
+       not reachable for the catalog) makes the result 'unavailable': the picture stays unnamed and is
+       tried again later. Only a picture that was read and matched nothing is marked tried. */
+    var OCR_BASE = 'vendor/tesseract/';
+    const OCR_BANDS = [[0.035, 0.075], [0.045, 0.06], [0.055, 0.075], [0.025, 0.055]];   // [top, height] as fractions of the card's height
+    const OCR_BAND_HEIGHT = 72;
+    var OCR_LOAD_TIMEOUT_MS = 180000;   // setting the worker up (downloads the first time)
+    var OCR_JOB_TIMEOUT_MS = 60000;     // one read of one title band
+    const OCR_IDLE_MS = 90000;
+    const NAME_CATALOG_URL = 'https://api.scryfall.com/catalog/card-names';
+    const NAME_CATALOG_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+    const NAME_CATALOG_DB = 'mtgNameCatalog';
+
+    // D14. The card-name catalog (about 700 KB) and the token names (about 10 KB) are kept in IndexedDB for a
+    // week; when Scryfall can't be asked an older copy is used, and with none at all this throws.
+    function openNameCatalogDb(){
+      return new Promise(function(resolve, reject){
+        if (typeof indexedDB === 'undefined'){ reject(new Error('IndexedDB is not available')); return; }
+        const req = indexedDB.open(NAME_CATALOG_DB, 1);
+        req.onupgradeneeded = function(){ req.result.createObjectStore('catalog'); };
+        req.onsuccess = function(){ resolve(req.result); };
+        req.onerror = function(){ reject(req.error || new Error('Could not open the name catalog store')); };
+        req.onblocked = function(){ reject(new Error('The name catalog store is blocked')); };
+      });
+    }
+
+    async function readNameCatalogCache(){
+      let db = null;
+      try {
+        db = await openNameCatalogDb();
+        return await new Promise(function(resolve, reject){
+          const req = db.transaction('catalog', 'readonly').objectStore('catalog').get('card-names');
+          req.onsuccess = function(){ resolve(req.result || null); };
+          req.onerror = function(){ reject(req.error); };
+        });
+      } catch(err){
+        return null;
+      } finally {
+        if (db) db.close();
+      }
+    }
+
+    async function writeNameCatalogCache(record){
+      let db = null;
+      try {
+        db = await openNameCatalogDb();
+        await new Promise(function(resolve, reject){
+          const tx = db.transaction('catalog', 'readwrite');
+          tx.objectStore('catalog').put(record, 'card-names');
+          tx.oncomplete = function(){ resolve(); };
+          tx.onerror = function(){ reject(tx.error); };
+          tx.onabort = function(){ reject(tx.error || new Error('Saving the name catalog was cancelled')); };
+        });
+      } catch(err){
+        console.warn('Could not keep the card-name catalog for later', err);
+      } finally {
+        if (db) db.close();
+      }
+    }
+
+    // D13a. Token names (Scryfall's t:token, with the catalog) are only blockers: text that matches one best is
+    // a token, not a card. Scryfall sends them as CSV, 175 rows a page; a page past the end is HTTP 422.
+    const NAME_TOKENS_URL = 'https://api.scryfall.com/cards/search?q=t%3Atoken&unique=cards&format=csv&page=';
+    const NAME_TOKENS_PAGE_ROWS = 175;
+    const NAME_TOKENS_MAX_PAGES = 20;
+
+    // The rows of a CSV text: quoted cells may hold commas, doubled quotes and line breaks.
+    function parseCsv(text){
+      const rows = [];
+      let row = [], cell = '', quoted = false;
+      const s = String(text || '');
+      for (let i = 0; i < s.length; i++){
+        const ch = s[i];
+        if (quoted){
+          if (ch === '"'){
+            if (s[i + 1] === '"'){ cell += '"'; i++; } else quoted = false;
+          } else cell += ch;
+        } else if (ch === '"') quoted = true;
+        else if (ch === ','){ row.push(cell); cell = ''; }
+        else if (ch === '\n' || ch === '\r'){
+          if (ch === '\r' && s[i + 1] === '\n') i++;
+          row.push(cell); cell = '';
+          if (row.length > 1 || row[0] !== '') rows.push(row);
+          row = [];
+        } else cell += ch;
+      }
+      if (cell !== '' || row.length){ row.push(cell); rows.push(row); }
+      return rows;
+    }
+
+    async function fetchTokenNames(){
+      const found = new Set();
+      for (let page = 1; page <= NAME_TOKENS_MAX_PAGES; page++){
+        const response = await scryfallFetch(NAME_TOKENS_URL + page);
+        if (response.status === 422 && page > 1) break;   // the page after the last one
+        if (!response.ok) throw new Error('Scryfall request failed (HTTP ' + response.status + ')');
+        const rows = parseCsv(await response.text());
+        const column = rows.length ? rows[0].indexOf('name') : -1;
+        if (column < 0) throw new Error('Scryfall sent no token names');
+        rows.slice(1).forEach(function(r){ if (r[column]) found.add(r[column]); });
+        if (rows.length - 1 < NAME_TOKENS_PAGE_ROWS) break;
+      }
+      if (!found.size) throw new Error('Scryfall sent no token names');
+      return Array.from(found);
+    }
+
+    // Resolves with { names, tokens }. A saved copy counts only when it has both lists: names without the token
+    // names would name tokens as cards.
+    async function loadNameCatalog(){
+      const cached = await readNameCatalogCache();
+      const usable = !!cached && typeof cached.fetchedAt === 'number' && Array.isArray(cached.names) && cached.names.length > 0
+        && Array.isArray(cached.tokens) && cached.tokens.length > 0;
+      const age = usable ? Date.now() - cached.fetchedAt : Infinity;
+      if (usable && age >= 0 && age < NAME_CATALOG_MAX_AGE_MS) return { names: cached.names, tokens: cached.tokens };
+      try {
+        const data = await fetchScryfallJson(NAME_CATALOG_URL);
+        const names = data && Array.isArray(data.data) ? data.data.filter(function(n){ return typeof n === 'string' && n; }) : [];
+        if (!names.length) throw new Error('Scryfall sent no card names');
+        const tokens = await fetchTokenNames();
+        await writeNameCatalogCache({ fetchedAt: Date.now(), names: names, tokens: tokens });
+        return { names: names, tokens: tokens };
+      } catch(err){
+        if (usable) return { names: cached.names, tokens: cached.tokens };   // an old list is better than none
+        throw err;
+      }
+    }
+
+    // D13. Text as the matcher compares it: straight quotes, accents removed, lower case, only a-z 0-9
+    // space comma apostrophe hyphen, single spaces.
+    function foldForMatch(s){
+      return straightenQuotes(String(s || '')).normalize('NFD').replace(/[^\x00-\x7f]/g, '').toLowerCase()
+        .replace(/[^a-z0-9 ,'-]/g, '').replace(/\s+/g, ' ').trim();
+    }
+
+    // The same fold of a text read from a picture, remembering where a character the fold removes sat (a
+    // symbol, a bracket, a stray mark): { t, cut }, cut[i] true when folded character i was followed by one.
+    // Accents don't count; they belong to the letter. Leading characters that can't start a name are dropped.
+    function foldTextForMatch(s){
+      const src = straightenQuotes(String(s || '')).normalize('NFD').toLowerCase();
+      let t = '';
+      const cut = [];
+      for (const ch of src){
+        if (ch >= '\u0300' && ch <= '\u036f') continue;   // combining marks
+        if (ch === ' '){
+          if (t && t[t.length - 1] !== ' '){ t += ' '; cut.push(false); }
+        } else if (/[a-z0-9,'-]/.test(ch)){
+          t += ch; cut.push(false);
+        } else if (t){
+          cut[t.length - 1] = true;
+        }
+      }
+      if (t[t.length - 1] === ' '){ t = t.slice(0, -1); cut.pop(); }
+      const lead = t.length - t.replace(/^[^a-z0-9]+/, '').length;
+      return { t: t.slice(lead), cut: cut.slice(lead) };
+    }
+
+    // D13a (2). The key a name answers to, or null when the fold drops the name's first characters
+    // ("_____ Goblin" would be "goblin").
+    function nameKeyOf(name){
+      const first = straightenQuotes(String(name)).normalize('NFD').trim().charAt(0).toLowerCase();
+      if (!/[a-z0-9]/.test(first)) return null;
+      return foldForMatch(name) || null;
+    }
+
+    // D13a. Every name a card face can show. A full name always keeps its own key; a face of "A // B" only
+    // fills a key no full name has, and a face two different cards share is left out. Token names go in as
+    // blockers (token: true) under keys no card has.
+    function buildNameIndex(names, tokenNames){
+      const list = (Array.isArray(names) ? names : []).filter(function(n){ return typeof n === 'string'; });
+      const cards = new Map();
+      list.forEach(function(n){
+        const k = nameKeyOf(n);
+        if (k && !cards.has(k)) cards.set(k, n);
+      });
+      const faces = new Map();
+      list.forEach(function(n){
+        if (n.indexOf(' // ') === -1) return;
+        n.split(' // ').forEach(function(face){
+          const fk = nameKeyOf(face);
+          if (!fk || cards.has(fk)) return;
+          if (!faces.has(fk)) faces.set(fk, new Set());
+          faces.get(fk).add(n);
+        });
+      });
+      faces.forEach(function(owners, fk){
+        if (owners.size === 1) cards.set(fk, owners.values().next().value);
+      });
+      const byKey = new Map();
+      cards.forEach(function(name, k){ if (k.length >= 3) byKey.set(k, { k: k, name: name }); });
+      (Array.isArray(tokenNames) ? tokenNames : []).forEach(function(n){
+        if (typeof n !== 'string') return;
+        [n].concat(n.indexOf(' // ') !== -1 ? n.split(' // ') : []).forEach(function(part){
+          const k = nameKeyOf(part);
+          if (k && k.length >= 3 && !byKey.has(k)) byKey.set(k, { k: k, name: n, token: true });
+        });
+      });
+      const entries = Array.from(byKey.values());
+      // Names a near read can match (D13: under 8 characters must be exact), by length.
+      const byLength = new Map();
+      let longest = 0;
+      entries.forEach(function(e){
+        if (e.k.length > longest) longest = e.k.length;
+        if (e.k.length < NEAR_MATCH_MIN_LENGTH) return;
+        if (!byLength.has(e.k.length)) byLength.set(e.k.length, []);
+        byLength.get(e.k.length).push(e);
+      });
+      return { entries: entries, byKey: byKey, byLength: byLength, longest: longest };
+    }
+
+    // Edit distance between a and b, or cap + 1 as soon as it must exceed cap.
+    function editDistanceCapped(a, b, cap){
+      const m = a.length, n = b.length;
+      if (Math.abs(m - n) > cap) return cap + 1;
+      let prev = new Array(n + 1), cur = new Array(n + 1);
+      for (let j = 0; j <= n; j++) prev[j] = j;
+      for (let i = 1; i <= m; i++){
+        cur[0] = i;
+        let rowMin = i;
+        for (let j = 1; j <= n; j++){
+          cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1));
+          if (cur[j] < rowMin) rowMin = cur[j];
+        }
+        if (rowMin > cap) return cap + 1;
+        const t = prev; prev = cur; cur = t;
+      }
+      return prev[n];
+    }
+
+    const NEAR_MATCH_MIN_LENGTH = 8;      // D13: a shorter name has to be read exactly
+    // D13a (5) asks 0.85. The gate (0 wrong on the English, token, non-English and non-card pictures) is not met at
+    // 0.85: an Italian "Picca Serpentina" reads as Serpentine (0.90), "Terminare" as Terminate, "Assassinare" as
+    // Assassinate. A cognate one letter off can't be told from a misread, so a near read now has to be 0.95: one
+    // letter off in a name of 20 or more characters, where a foreign word is very unlikely to land that close.
+    const NEAR_MATCH_MIN_SCORE = 0.95;
+    const MATCH_MIN_GOT = 4;              // D13: too little to go on below this
+
+    // D13a. The card the recognised text names, or null when no card matches clearly enough.
+    // Returns { name, score, got }: score is 1 - distance/length, got the characters matched.
+    // A window of the text starts at one of the first few words (frame junk can come before the name) and ends
+    // at a word boundary: the end, a space, or where a character the fold removes sat.
+    function matchCardName(text, index){
+      if (!index || !Array.isArray(index.entries)) return null;
+      const folded = foldTextForMatch(text);
+      const t = folded.t, cut = folded.cut;
+      if (t.length < 3) return null;
+      const starts = [0];
+      for (let i = 1; i < Math.min(t.length, 8); i++) if (t[i - 1] === ' ' && t[i] !== ' ') starts.push(i);
+      const windows = [];   // { s, w }
+      starts.forEach(function(s){
+        const last = Math.min(t.length, s + index.longest + NEAR_MATCH_SLACK);
+        for (let e = s + 1; e <= last; e++){
+          if (t[e - 1] === ' ') continue;
+          if (e === t.length || t[e] === ' ' || cut[e - 1]) windows.push({ s: s, w: t.slice(s, e) });
+        }
+      });
+
+      // D13a (4). A window that is a name exactly wins outright, the longest name first.
+      let exact = null;
+      windows.forEach(function(x){
+        const e = index.byKey.get(x.w);
+        if (e && e.k.length >= MATCH_MIN_GOT && (!exact || e.k.length > exact.k.length)) exact = e;
+      });
+      if (exact){
+        // Unless a longer name that starts the same way also reads well: then the text may be that card.
+        const longer = index.entries.filter(function(e){ return e.k.length > exact.k.length && e.k.indexOf(exact.k) === 0; });
+        const rival = nearMatches(longer, windows).length > 0;
+        if (exact.token || rival) return null;
+        return { name: exact.name, score: 1, got: exact.k.length };
+      }
+
+      const cands = nearMatches(null, windows, index);
+      if (!cands.length) return null;
+      cands.sort(function(a, b){ return b.got - a.got || b.score - a.score; });
+      const best = cands[0];
+      let second = null;
+      for (let i = 1; i < cands.length; i++){
+        const c = cands[i];
+        if (c.name === best.name) continue;
+        if (best.k.indexOf(c.k) === 0) continue;   // a shorter name that is the start of the winner's
+        second = c;
+        break;
+      }
+      if (best.token) return null;   // D13a (6): the text is best explained by a token
+      const clear = best.score >= NEAR_MATCH_MIN_SCORE - 1e-9 && best.got >= MATCH_MIN_GOT
+        && (!second || best.score - second.score >= 0.09 || best.got - second.got >= 4);
+      return clear ? { name: best.name, score: best.score, got: best.got } : null;
+    }
+
+    const NEAR_MATCH_SLACK = 2;   // a window may be this much longer or shorter than the name
+
+    // Entries (the given ones, or every name of the index long enough) that some window reads nearly: the
+    // length is checked first, so only names about as long as a window are compared.
+    function nearMatches(entries, windows, index){
+      const out = [];
+      const byLen = new Map();
+      windows.forEach(function(x){
+        if (!byLen.has(x.w.length)) byLen.set(x.w.length, new Set());
+        byLen.get(x.w.length).add(x.w);
+      });
+      const check = function(e){
+        const kl = e.k.length;
+        if (kl < NEAR_MATCH_MIN_LENGTH) return;
+        const cap = Math.floor(kl * (1 - NEAR_MATCH_MIN_SCORE) + 1e-9);
+        if (cap < 1) return;
+        const reach = Math.min(cap, NEAR_MATCH_SLACK);
+        let d = cap + 1;
+        for (let L = kl - reach; L <= kl + reach; L++){
+          const set = byLen.get(L);
+          if (!set) continue;
+          set.forEach(function(w){
+            if (d === 0) return;
+            const dd = editDistanceCapped(e.k, w, Math.min(cap, d));
+            if (dd < d) d = dd;
+          });
+        }
+        if (d > cap) return;
+        out.push({ name: e.name, k: e.k, token: !!e.token, got: kl - d, score: 1 - d / kl });
+      };
+      if (entries){
+        entries.forEach(check);
+      } else {
+        const lengths = Array.from(byLen.keys());
+        const low = Math.min.apply(null, lengths) - NEAR_MATCH_SLACK, high = Math.max.apply(null, lengths) + NEAR_MATCH_SLACK;
+        index.byLength.forEach(function(group, kl){
+          if (kl < low || kl > high) return;
+          group.forEach(check);
+        });
+      }
+      return out;
+    }
+
+    var nameIndexMemo = null;   // { index, at }: the built index, kept for the session
+    async function loadNameIndex(){
+      if (nameIndexMemo && Date.now() - nameIndexMemo.at < 24 * 60 * 60 * 1000) return nameIndexMemo.index;
+      const catalog = await loadNameCatalog();
+      const index = buildNameIndex(catalog.names, catalog.tokens);
+      nameIndexMemo = { index: index, at: Date.now() };
+      return index;
+    }
+
+    // D16. One status message per page visit says why names can't be read from pictures.
+    var recognizerPromise = null;       // the worker (or null) being, or already, set up
+    var recognizerFailedAt = 0;         // a failed load isn't retried for 30 seconds
+    var recognizerNoticeShown = false;
+    var recognizerIdleTimer = null;
+    var recognizerJobs = 0;
+
+    const FILE_PAGE_NOTICE = 'Card names can\'t be read from pictures when the page is opened from a file. Name them from the deck list.';
+
+    function recognizerNotice(message){
+      if (recognizerNoticeShown) return;
+      recognizerNoticeShown = true;
+      setStatus(message);
+    }
+
+    function loadRecognizerScript(src){
+      return new Promise(function(resolve, reject){
+        const s = document.createElement('script');
+        s.src = src;
+        s.onload = function(){ resolve(); };
+        s.onerror = function(){ s.remove(); reject(new Error('Could not load ' + src)); };
+        document.head.appendChild(s);
+      });
+    }
+
+    // The recognition worker has one owner: this function. The library hands its own worker object over only
+    // once it is completely set up, so the owner also keeps every browser Worker the library starts while
+    // setting up, and ends all of them when setting up fails or takes too long, when a worker finishes after
+    // the owner gave up on it, and when a worker crashes. Every read through the handle has a time limit.
+    // Whatever goes wrong the answer is no worker (null) here and 'unavailable' for the reader, never a hang.
+    // Resolves with a handle { recognize(canvas), terminate() }, or null.
+    function startRecognizer(){
+      const owned = [];
+      let lib = null, abandoned = false, gone = false, broken = false, failSetup = null, failRead = null;
+
+      function release(){
+        owned.forEach(function(w){ try { w.terminate(); } catch(_){} });
+        if (lib){ try { Promise.resolve(lib.terminate()).catch(function(){}); } catch(_){} }
+      }
+      // Every trouble the library or a browser Worker reports ends up here.
+      function trouble(err){
+        broken = true;
+        const reason = err instanceof Error ? err : new Error(String(err && err.message || err));
+        if (failRead) failRead(reason); else if (failSetup) failSetup(reason);
+      }
+
+      return (async function(){
+        await null;
+        let timer = null;
+        try {
+          if (!window.Tesseract) await loadRecognizerScript(OCR_BASE + 'tesseract.min.js');
+          if (!window.Tesseract || typeof window.Tesseract.createWorker !== 'function') throw new Error('The text reading library did not start');
+          const base = new URL(OCR_BASE, document.baseURI).href;
+          const setupFailed = new Promise(function(_, reject){ failSetup = reject; });
+          const tooLong = new Promise(function(_, reject){
+            timer = setTimeout(function(){ reject(new Error('Loading the text reading library took too long')); }, OCR_LOAD_TIMEOUT_MS);
+          });
+          // The library starts its Worker while createWorker is being called, so look at the Workers made then.
+          const Native = window.Worker;
+          let creating;
+          window.Worker = function(){
+            const w = Reflect.construct(Native, arguments);
+            owned.push(w);
+            w.addEventListener('error', function(ev){ ev.preventDefault(); trouble(ev && ev.message || 'The text reading worker stopped'); });
+            return w;
+          };
+          window.Worker.prototype = Native.prototype;
+          try {
+            creating = window.Tesseract.createWorker('eng', 1, {
+              workerPath: base + 'worker.min.js',
+              corePath: base + 'tesseract-core-simd-lstm.wasm.js',
+              langPath: base,
+              cacheMethod: 'none',   // the service worker keeps the files; no second copy in the browser's own store
+              errorHandler: trouble  // without one the library throws, and a failed download leaves it waiting for ever
+            });
+          } finally {
+            window.Worker = Native;
+          }
+          const ready = (async function(){
+            lib = await creating;
+            if (abandoned){ release(); throw new Error('The text reading worker arrived after it was given up on'); }
+            await lib.setParameters({ tessedit_pageseg_mode: '7' });   // a single line of text
+          })();
+          ready.catch(function(){});
+          try {
+            await Promise.race([ready, setupFailed, tooLong]);
+          } finally {
+            clearTimeout(timer);
+            failSetup = null;
+          }
+          return {
+            recognize: function(canvas){
+              return new Promise(function(resolve, reject){
+                if (broken || gone){ reject(new Error('The text reading worker is not running')); return; }
+                function end(){ clearTimeout(limit); if (failRead === stop) failRead = null; }
+                function stop(err){ end(); reject(err); }
+                const limit = setTimeout(function(){ stop(new Error('Reading a card name took too long')); }, OCR_JOB_TIMEOUT_MS);
+                failRead = stop;
+                Promise.resolve(lib.recognize(canvas, {}, { text: true })).then(function(r){ end(); resolve(r); }, function(e){ end(); reject(e); });
+              });
+            },
+            terminate: function(){
+              gone = true; broken = true;
+              release();
+              if (failRead) failRead(new Error('The text reading worker was stopped'));
+            }
+          };
+        } catch(err){
+          abandoned = true;
+          console.warn('Text recognition is unavailable', err);
+          release();
+          return null;
+        }
+      })();
+    }
+
+    // Resolves with the recognition worker, or null (with one status message) when it can't be had.
+    function loadRecognizer(){
+      if (recognizerPromise) return recognizerPromise;
+      if (isFileProtocol()){
+        recognizerNotice(FILE_PAGE_NOTICE);
+        return Promise.resolve(null);
+      }
+      if (recognizerPaused()) return Promise.resolve(null);
+      const promise = startRecognizer().then(function(handle){
+        if (handle) return handle;
+        recognizerFailedAt = Date.now();
+        if (recognizerPromise === promise) recognizerPromise = null;
+        recognizerNotice(navigator.onLine === false
+          ? 'Card names can\'t be read from pictures yet: the text reading files aren\'t saved on this device and you are offline. Name them from the deck list, or try again online.'
+          : 'Couldn\'t load the text reading library, so card names can\'t be read from pictures. Name them from the deck list.');
+        return null;
+      });
+      recognizerPromise = promise;
+      return promise;
+    }
+
+    // True while reading names is known not to work (page opened from a file, or a failure in the last 30 seconds).
+    function recognizerPaused(){
+      return isFileProtocol() || !!(recognizerFailedAt && Date.now() - recognizerFailedAt < 30000);
+    }
+
+    // A worker that failed while reading is ended and not tried again for 30 seconds.
+    function dropRecognizer(handle){
+      recognizerFailedAt = Date.now();
+      recognizerPromise = null;
+      handle.terminate();
+      recognizerNotice('Reading card names from pictures stopped working. Name them from the deck list.');
+    }
+
+    // The worker takes memory; let it go when nothing has been read for a while.
+    function scheduleRecognizerIdle(){
+      clearTimeout(recognizerIdleTimer);
+      recognizerIdleTimer = setTimeout(function(){
+        if (recognizerJobs > 0) return;
+        const pending = recognizerPromise;
+        recognizerPromise = null;
+        if (pending) pending.then(function(w){ if (w){ try { w.terminate(); } catch(_){} } });
+      }, OCR_IDLE_MS);
+    }
+
+    // D12. The title band of the card (bands as listed in OCR_BANDS), on white, 72 px tall, grey, contrast
+    // stretched from the 1st to the 99th percentile, optionally inverted.
+    function ocrBandCanvas(bitmap, top, height, invert){
+      const W = bitmap.width, H = bitmap.height;
+      const sx = Math.round(W * 0.06), sw = Math.max(1, Math.round(W * 0.88));
+      const sy = Math.min(H - 1, Math.round(H * top)), sh = Math.max(1, Math.min(H - sy, Math.round(H * height)));
+      const outH = OCR_BAND_HEIGHT, outW = Math.max(1, Math.round(sw * outH / sh));
+      const canvas = document.createElement('canvas');
+      canvas.width = outW; canvas.height = outH;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, outW, outH);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, outW, outH);
+      const img = ctx.getImageData(0, 0, outW, outH);
+      const d = img.data, n = outW * outH;
+      const grey = new Uint8Array(n), hist = new Uint32Array(256);
+      for (let i = 0, p = 0; i < n; i++, p += 4){
+        const g = Math.round(0.2126 * d[p] + 0.7152 * d[p + 1] + 0.0722 * d[p + 2]);
+        grey[i] = g; hist[g]++;
+      }
+      let lo = 0, hi = 255, run = 0;
+      const loAt = n * 0.01, hiAt = n * 0.99;
+      for (let v = 0; v < 256; v++){ run += hist[v]; if (run >= loAt){ lo = v; break; } }
+      run = 0;
+      for (let v = 0; v < 256; v++){ run += hist[v]; if (run >= hiAt){ hi = v; break; } }
+      const scale = hi > lo ? 255 / (hi - lo) : 1;
+      for (let i = 0, p = 0; i < n; i++, p += 4){
+        let v = hi > lo ? Math.round((grey[i] - lo) * scale) : grey[i];
+        v = v < 0 ? 0 : v > 255 ? 255 : v;
+        if (invert) v = 255 - v;
+        d[p] = d[p + 1] = d[p + 2] = v; d[p + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+      return canvas;
+    }
+
+    // Recognising the name from the picture. Resolves with a card name, null when the picture was read
+    // and no card matched clearly, 'unreadable' when this picture can't be read (its bytes can't be had or
+    // decoded: it never will be, so it is marked tried), or 'unavailable' when nothing can be read for now
+    // (library missing or failed, page opened from a file, no card-name catalog yet, a worker that crashed or
+    // took too long: the run stops and tries again later).
+    async function recognizeCardName(item){
+      if (!item || item.type !== 'stored' || !item.key) return null;
+      if (recognizerPaused()){   // nothing can be read: the catalog isn't worth asking for
+        if (isFileProtocol()) recognizerNotice(FILE_PAGE_NOTICE);
+        return 'unavailable';
+      }
+      let index;
+      try { index = await loadNameIndex(); }
+      catch(err){
+        console.warn('The card-name catalog is not available for reading names', err);
+        recognizerNotice(navigator.onLine === false
+          ? 'Card names can\'t be read from pictures yet: the card name list isn\'t saved on this device and you are offline. Name them from the deck list, or try again online.'
+          : 'Card names can\'t be read from pictures right now: the card name list couldn\'t be loaded. Name them from the deck list, or try again later.');
+        return 'unavailable';
+      }
+      recognizerJobs++;
+      clearTimeout(recognizerIdleTimer);
+      let bitmap = null;
+      try {
+        const worker = await loadRecognizer();
+        if (!worker) return 'unavailable';
+        let blob;
+        try { blob = await imageStore.getBlob(item.key, item.mime || null); }
+        catch(err){ console.warn('Could not read the picture to find its name', err); return 'unreadable'; }
+        try { bitmap = await createImageBitmap(blob); }
+        catch(err){ console.warn('Could not decode the picture to find its name', err); return 'unreadable'; }
+        try {
+          for (let b = 0; b < OCR_BANDS.length; b++){
+            for (let inv = 0; inv < 2; inv++){
+              const canvas = ocrBandCanvas(bitmap, OCR_BANDS[b][0], OCR_BANDS[b][1], inv === 1);
+              const result = await worker.recognize(canvas);
+              const hit = matchCardName(result && result.data ? String(result.data.text || '').replace(/\n/g, ' ') : '', index);
+              if (hit) return hit.name;
+            }
+          }
+          return null;
+        } catch(err){
+          console.warn('Reading a card name failed', err);
+          dropRecognizer(worker);
+          return 'unavailable';
+        }
+      } finally {
+        if (bitmap && bitmap.close) bitmap.close();
+        recognizerJobs--;
+        scheduleRecognizerIdle();
+      }
+    }
+
+    // D15. After the page has loaded: one picture at a time, every upload or link with no name, nothing
+    // tried yet and not named by the user (a saved layout's pictures too). One row per picture.
+    function unnamedImageRows(){
+      const seen = new Set(), out = [];
+      pages.forEach(function(m){
+        m.items.forEach(function(it){
+          if (!it || !isImageItem(it) || seen.has(it)) return;
+          const row = imageRowItems(it);
+          row.forEach(function(x){ seen.add(x); });
+          if (row.some(function(x){ return x.nameSource || x.nameTried; })) return;
+          out.push(it);
+        });
+      });
+      return out;
+    }
+
+    // F12. Progress and a summary for the pictures being read, whoever queued them: the background run over a
+    // saved layout, or a picture added a moment ago. A batch is the pictures queued while earlier ones are
+    // still waiting; it reports once, when the last one is done, and only if some picture reached the
+    // recognition step (a picture named from its file name has nothing to report).
+    var namingBatch = null;
+    function joinNamingBatch(count){
+      if (!namingBatch) namingBatch = { total: 0, done: 0, named: 0, unnamed: 0, deferred: 0, reads: 0, reported: false };
+      namingBatch.total += count;
+      return namingBatch;
+    }
+    function endNamingBatchIfDone(batch){
+      if (batch.reported || batch.done < batch.total) return;
+      batch.reported = true;
+      if (namingBatch === batch) namingBatch = null;
+      if (!batch.reads) return;
+      const cards = function(n){ return n + (n === 1 ? ' card' : ' cards'); };
+      if (batch.named){
+        setStatus('Named ' + cards(batch.named) + ' from ' + (batch.named === 1 ? 'its picture' : 'their pictures') + (batch.deferred ? '. ' + cards(batch.deferred) + ' will be tried again later.' : batch.unnamed ? '. ' + cards(batch.unnamed) + ' could not be read; name ' + (batch.unnamed === 1 ? 'it' : 'them') + ' from the deck list.' : ''));
+      } else if (batch.deferred){
+        if (!recognizerNoticeShown) setStatus('Card names can\'t be read right now. They will be tried again next time.');
+      } else if (batch.unnamed){
+        setStatus('Could not read ' + (batch.unnamed === 1 ? 'a card name' : 'card names') + ' from the pictures. Name ' + (batch.unnamed === 1 ? 'it' : 'them') + ' from the deck list.');
+      }
+    }
+
+    var nameReadingRunning = false, nameReadingAgain = false;
+    async function readNamesOfUnnamedImages(){
+      if (nameReadingRunning){ nameReadingAgain = true; return null; }   // pictures added meanwhile are read when this run ends
+      const todo = unnamedImageRows();
+      const result = { total: todo.length, named: 0, unnamed: 0, deferred: 0 };
+      if (!todo.length) return result;
+      nameReadingRunning = true;
+      const batch = joinNamingBatch(todo.length);
+      let queued = 0, stopped = false;
+      try {
+        for (let i = 0; i < todo.length; i++){
+          let outcome = 'deferred';
+          queued++;
+          try { outcome = await autoNameImage(todo[i], undefined, batch); } catch(err){ console.warn('Naming a picture failed', err); }
+          if (outcome === 'named') result.named++;
+          else if (outcome === 'unnamed') result.unnamed++;
+          else { result.deferred = todo.length - i; stopped = true; break; }   // can't be done now (offline, no library): the rest wait for next time
+        }
+      } finally {
+        nameReadingRunning = false;
+        const unqueued = todo.length - queued;   // not waited for, and tried again next time
+        batch.total -= unqueued;
+        if (stopped) batch.deferred += unqueued;
+        endNamingBatchIfDone(batch);
+      }
+      if (nameReadingAgain){
+        nameReadingAgain = false;
+        if (!stopped) await readNamesOfUnnamedImages();
+      }
+      return result;
+    }
+
+    // R5. Tries to name a picture, one picture at a time. clues: { fileName, description }, saved on the
+    // item first so a retry after a reload still has them. Order: a card id in the file name, the
+    // description the page gave the picture, the cleaned file name, then (uploads only) recognition.
+    // 'named' | 'unnamed' (every step ran, nothing matched: nameTried is set) | 'deferred' (a step
+    // couldn't run: tried again later).
+    let imageNamingQueue = Promise.resolve();
+    function autoNameImage(item, clues, batch){
+      const mine = batch || joinNamingBatch(1);
+      const result = imageNamingQueue.then(async function(){
+        let outcome = 'deferred', failure = null;
+        try { outcome = await nameImageNow(item, clues, mine); } catch(err){ failure = err; }
+        if (outcome === 'named') mine.named++;
+        else if (outcome === 'unnamed') mine.unnamed++;
+        else mine.deferred++;
+        mine.done++;
+        endNamingBatchIfDone(mine);
+        if (failure) throw failure;
+        return outcome;
+      });
+      imageNamingQueue = result.catch(function(){});
+      return result;
+    }
+
+    // F2. A row has one name decision. A picture that joins a row which already has one takes it over, so the
+    // name (or the user's cleared name) survives the other copies being removed, saved and reloaded. A name the
+    // user chose beats one found automatically; copies that already have a decision keep it.
+    function reconcileRowDecision(rowItems){
+      const decided = rowItems.find(function(it){ return it.nameSource === 'user'; }) || rowItems.find(function(it){ return it.nameSource; });
+      if (!decided) return null;
+      let changed = false;
+      rowItems.forEach(function(it){
+        if (it.nameSource){ return; }
+        it.name = decided.name; it.nameSource = decided.nameSource;
+        delete it.nameClues; delete it.nameTried;
+        changed = true;
+      });
+      if (changed) saveState();
+      return decided;
+    }
+
+    async function nameImageNow(item, clues, batch){
+      if (!isImageItem(item)) return 'unnamed';
+      let rowItems = imageRowItems(item);
+      const decided = reconcileRowDecision(rowItems);
+      if (decided) return nameOrNull(decided.name) ? 'named' : 'unnamed';   // already named, or the user cleared it
+      if (rowItems.some(function(it){ return it.nameTried; })) return 'unnamed';
+      const saved = (rowItems.find(function(it){ return it.nameClues; }) || {}).nameClues;
+      const have = Object.assign({}, cleanNameClues(saved), cleanNameClues(clues));
+      if (Object.keys(have).length){
+        rowItems.forEach(function(it){ it.nameClues = Object.assign({}, have); });
+        saveState();
+      }
+      try {
+        const fromId = have.fileName ? scryfallIdFromImageUrl(have.fileName) : null;
+        if (fromId){
+          const card = await lookupCardById(fromId.id);
+          if (card && nameOrNull(card.name)){ setImageName(item, card.name, 'file'); return 'named'; }
+        }
+        let asked = '';
+        if (have.description){
+          const name = await lookupCardNameExact(have.description);
+          if (name){ setImageName(item, name, 'drop'); return 'named'; }
+          asked = foldName(straightenQuotes(have.description));
+        }
+        const cleaned = have.fileName && !fromId ? cardNameFromFileName(have.fileName) : null;
+        if (cleaned && foldName(straightenQuotes(cleaned)) !== asked){
+          const name = await lookupCardNameExact(cleaned);
+          if (name){ setImageName(item, name, 'file'); return 'named'; }
+        }
+        if (item.type === 'stored'){
+          if (batch){
+            batch.reads++;
+            if (!recognizerPaused()) setStatus('Reading card names… (' + (batch.done + 1) + '/' + batch.total + ')');
+          }
+          const read = await recognizeCardName(item);
+          if (read === 'unavailable') return 'deferred';
+          if (typeof read === 'string' && read && read !== 'unreadable'){ setImageName(item, read, 'ocr'); return 'named'; }
+        }
+      } catch(err){
+        console.warn('Naming a picture was deferred', err);
+        return 'deferred';
+      }
+      rowItems = imageRowItems(item);
+      if (rowItems.some(function(it){ return it.nameSource; })) return 'named';   // the user named it meanwhile
+      rowItems.forEach(function(it){ it.nameTried = true; delete it.nameClues; });
+      saveState();
+      return 'unnamed';
     }
 
     async function addCardByName(name){
@@ -3883,7 +4956,16 @@
       return { found: results, failed: failed };
     }
 
+    // While a decklist is being imported nothing else asks Scryfall for suggestions (they would queue
+    // ahead of the import's own requests).
     async function importDecklist(text){
+      decklistImportsRunning++;
+      closeAllSuggests();
+      try { return await importDecklistNow(text); }
+      finally { decklistImportsRunning--; }
+    }
+
+    async function importDecklistNow(text){
       const namesAll = parseDecklist(text);
       const ignoreBasics = !!(ignoreBasicsChk && ignoreBasicsChk.checked);
       const ignoreSnow = !!(ignoreSnowChk && ignoreSnowChk.checked);
@@ -3923,8 +5005,333 @@
 
     addCardBtn.addEventListener('click', function(){
       var name=cardSearch.value.trim();
+      cardSearchSuggest.close();
       if(name){ addCardByName(name); cardSearch.select(); }
     });
+
+    /* ===== Card suggestions (R6) =====
+       A list of cards under a text box, as you type: each row has the card's picture, name and type
+       line. One /cards/search request gives the cards (D3): names that start with what was typed (or
+       whose back face does), one card per name, the most played first. Only the newest lookup's answer
+       is ever shown, and nothing is asked while offline, while a decklist import runs, or while
+       Scryfall has asked us to wait (D5). A failed lookup shows nothing: suggestions are a
+       convenience, never an error.
+       Every lookup belongs to a session of its text box. One check, stillWanted, says whether the session's
+       newest lookup is still wanted (no newer typing, Esc, outside click or import since, and nothing
+       blocking suggestions); it is asked before the request is sent (even when the request is waiting in
+       the shared queue), when the answer arrives, and before the list is shown. */
+    const SUGGEST_MIN_CHARS = 2, SUGGEST_DEBOUNCE_MS = 250, SUGGEST_MAX_ROWS = 8;
+    const suggestCache = new Map();   // folded query -> cards (this session)
+    const suggestInflight = new Map();   // folded query -> { promise, wants }: one request however many sessions ask
+    const suggestSessions = new Set();
+    let decklistImportsRunning = 0;
+    let suggestCounter = 0;
+
+    // Nothing is asked for, and nothing shown, while offline, while a decklist import runs, or while Scryfall
+    // has asked us to wait.
+    function suggestionsAllowed(){
+      return navigator.onLine !== false && decklistImportsRunning === 0 && Date.now() >= scryfallPausedUntil;
+    }
+
+    function closeAllSuggests(){
+      suggestSessions.forEach(function(s){ s.close(); });
+    }
+    window.addEventListener('offline', closeAllSuggests);
+
+    function cardFaceImages(card){
+      if (card && card.image_uris) return card.image_uris;
+      const faces = card && Array.isArray(card.card_faces) ? card.card_faces : [];
+      return faces[0] && faces[0].image_uris ? faces[0].image_uris : null;
+    }
+
+    function cardTypeLine(card){
+      if (card && card.type_line) return card.type_line;
+      const faces = card && Array.isArray(card.card_faces) ? card.card_faces : [];
+      return faces[0] && faces[0].type_line ? faces[0].type_line : '';
+    }
+
+    // Scryfall's search for cards whose name, or whose second face's name, starts with `text`: a regex
+    // (the slashes of `A // B` are escaped, they would end it), straight quotes, one space between words.
+    function suggestionSearchUrl(text){
+      const typed = straightenQuotes(String(text)).replace(/\s+/g, ' ').trim();
+      const escaped = typed.replace(/[\\^$.|?*+()[\]{}\/]/g, '\\$&');
+      return 'https://api.scryfall.com/cards/search?q=' + encodeURIComponent('name:/(^|\\/\\/ )' + escaped + '/') + '&unique=cards&order=edhrec';
+    }
+
+    // The cards to suggest for `query` (up to 8, in the order Scryfall gives them). A 404 is "no card".
+    // Throws when Scryfall couldn't be asked.
+    // `wanted()` says whether the caller still wants the answer. The request is sent only while some caller
+    // (the same text asked for twice shares one request) does; with none left it is dropped (error.cancelled).
+    async function fetchCardSuggestions(query, wanted){
+      const key = foldName(query).replace(/\s+/g, ' ');
+      if (suggestCache.has(key)) return suggestCache.get(key);
+      let entry = suggestInflight.get(key);
+      if (!entry){
+        entry = { wants: new Set(), promise: null };
+        const mine = entry;
+        entry.promise = (async function(){
+          try {
+            const found = await fetchScryfallJson(suggestionSearchUrl(query), function(){
+              return Array.from(mine.wants).some(function(w){ return w(); });
+            });
+            const cards = (found && Array.isArray(found.data) ? found.data : []).filter(function(card){
+              return card && card.id && cardFaceImages(card) && cardFaceImages(card).small;
+            }).slice(0, SUGGEST_MAX_ROWS);
+            if (suggestCache.size >= 200) suggestCache.delete(suggestCache.keys().next().value);
+            suggestCache.set(key, cards);
+            return cards;
+          } finally {
+            if (suggestInflight.get(key) === mine) suggestInflight.delete(key);
+          }
+        })();
+        suggestInflight.set(key, entry);
+      }
+      entry.wants.add(typeof wanted === 'function' ? wanted : function(){ return true; });
+      return entry.promise;
+    }
+
+    // R6. Shows suggestions under `input` while the user types (at least 2 characters, 250 ms after the
+    // last key). Picking a row calls options.onPick(card) with Scryfall's card object, exactly the
+    // printing whose picture was shown. Keys: Up/Down move (and wrap), Enter picks the highlighted row
+    // (with none highlighted the key is left to the page), Esc and Tab close. The text box is a
+    // combobox for screen readers (the list is a listbox, aria-activedescendant names the highlighted row).
+    function attachCardSuggest(input, options){
+      const onPick = options && typeof options.onPick === 'function' ? options.onPick : function(){};
+      const listId = 'cardSuggest' + (++suggestCounter);
+      const list = document.createElement('ul');
+      list.className = 'suggest-list'; list.id = listId; list.hidden = true;
+      list.setAttribute('role', 'listbox');
+      list.setAttribute('aria-label', 'Card suggestions');
+      document.body.appendChild(list);
+      const saved = ['role', 'aria-autocomplete', 'aria-expanded', 'aria-controls', 'aria-haspopup', 'autocomplete'].map(function(a){ return [a, input.getAttribute(a)]; });
+      input.setAttribute('role', 'combobox');
+      input.setAttribute('aria-autocomplete', 'list');
+      input.setAttribute('aria-haspopup', 'listbox');
+      input.setAttribute('aria-expanded', 'false');
+      input.setAttribute('aria-controls', listId);
+      input.setAttribute('autocomplete', 'off');
+      let cards = [], active = -1, wanted = 0, timer = null, working = false;
+
+      function rows(){ return Array.from(list.children); }
+      // The session's one check: is the lookup numbered `mine` (the newest) still wanted?
+      function stillWanted(mine){ return mine === wanted && suggestionsAllowed(); }
+      function isOpen(){ return !list.hidden; }
+
+      // The list goes under the box when the visible space there is enough for it (or for 160 px of it), else
+      // above the box when that has more room, and never taller than the room on the side it is on, so it
+      // always lies inside what can be seen (a phone's keyboard makes the visible part short).
+      function place(){
+        const r = input.getBoundingClientRect();
+        const margin = 16, edge = 8, gap = 4;
+        const vv = window.visualViewport;
+        const vw = document.documentElement.clientWidth || window.innerWidth;
+        const seenTop = vv ? vv.offsetTop : 0;
+        const seenBottom = seenTop + (vv ? Math.min(vv.height, window.innerHeight) : window.innerHeight);
+        const width = Math.min(Math.max(r.width, 320), vw - 2 * margin);
+        list.style.width = width + 'px';
+        list.style.left = Math.min(Math.max(r.left, margin), vw - margin - width) + 'px';
+        list.style.maxHeight = '';
+        const natural = list.offsetHeight;
+        const below = seenBottom - edge - (r.bottom + gap);
+        const above = (r.top - gap) - (seenTop + edge);
+        const up = below < Math.min(natural, 160) && above > below;
+        const room = Math.max(0, up ? above : below);
+        list.style.maxHeight = room + 'px';
+        const height = Math.min(list.offsetHeight, room);
+        list.style.top = (up ? r.top - gap - height : r.bottom + gap) + 'px';
+      }
+
+      function setActive(i){
+        active = i;
+        rows().forEach(function(li, n){ li.setAttribute('aria-selected', n === i ? 'true' : 'false'); });
+        if (i >= 0 && list.children[i]){
+          input.setAttribute('aria-activedescendant', list.children[i].id);
+          list.children[i].scrollIntoView({ block: 'nearest' });
+        } else input.removeAttribute('aria-activedescendant');
+      }
+
+      function hide(){
+        list.hidden = true;
+        list.textContent = '';
+        cards = [];
+        active = -1;
+        input.setAttribute('aria-expanded', 'false');
+        input.removeAttribute('aria-activedescendant');
+      }
+
+      // Drops any lookup still waiting (not yet asked, or waiting for its answer).
+      function cancelPending(){
+        clearTimeout(timer);
+        timer = null;
+        wanted++;
+        working = false;
+      }
+
+      // Drops any lookup still waiting and hides the list.
+      function close(){
+        cancelPending();
+        hide();
+      }
+
+      function pick(i){
+        const card = cards[i];
+        if (!card) return;
+        close();
+        onPick(card);
+      }
+
+      function show(found){
+        hide();
+        if (!found.length) return;
+        cards = found;
+        found.forEach(function(card, i){
+          const li = document.createElement('li');
+          li.className = 'suggest-opt'; li.id = listId + '-' + i;
+          li.setAttribute('role', 'option');
+          li.setAttribute('aria-selected', 'false');
+          const pic = document.createElement('img');
+          pic.className = 'suggest-pic'; pic.alt = ''; pic.loading = 'lazy'; pic.width = 36; pic.height = 50;
+          pic.src = cardFaceImages(card).small;
+          const text = document.createElement('span');
+          text.className = 'suggest-text';
+          const name = document.createElement('span');
+          name.className = 'suggest-name'; name.textContent = card.name;
+          const type = document.createElement('span');
+          type.className = 'suggest-type'; type.textContent = cardTypeLine(card);
+          text.append(name, type);
+          li.append(pic, text);
+          li.addEventListener('mousemove', function(){ if (active !== i) setActive(i); });
+          li.addEventListener('click', function(){ pick(i); });
+          list.appendChild(li);
+        });
+        list.hidden = false;
+        input.setAttribute('aria-expanded', 'true');
+        place();
+      }
+
+      async function lookup(query, mine){
+        timer = null;
+        if (mine !== wanted) return;
+        if (!stillWanted(mine)){ working = false; hide(); return; }
+        working = true;
+        try {
+          const found = await fetchCardSuggestions(query, function(){ return stillWanted(mine); });
+          if (!stillWanted(mine)){ if (mine === wanted){ working = false; hide(); } return; }
+          working = false;
+          show(found);
+        } catch(err){
+          if (!(err && err.cancelled)) console.warn('Card suggestions unavailable', err);
+          if (mine === wanted){ working = false; hide(); }
+        }
+      }
+
+      function schedule(){
+        clearTimeout(timer);
+        timer = null;
+        const mine = ++wanted;
+        working = false;
+        hide();
+        const query = input.value.trim();
+        if (foldName(query).length < SUGGEST_MIN_CHARS) return;
+        working = true;
+        timer = setTimeout(function(){ lookup(query, mine); }, SUGGEST_DEBOUNCE_MS);
+      }
+
+      function onKeydown(e){
+        if (e.isComposing) return;
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp'){
+          if (!isOpen()){
+            if (e.key === 'ArrowDown' && foldName(input.value).length >= SUGGEST_MIN_CHARS){
+              e.preventDefault();
+              clearTimeout(timer);
+              lookup(input.value.trim(), ++wanted);   // no waiting: the key asks for the list
+            }
+            return;
+          }
+          e.preventDefault();
+          const n = cards.length;
+          setActive(e.key === 'ArrowDown' ? (active + 1) % n : (active <= 0 ? n - 1 : active - 1));
+        } else if (e.key === 'Enter'){
+          if (isOpen() && active >= 0){ e.preventDefault(); e.stopPropagation(); pick(active); }
+          else close();   // the typed text is added as usual; no suggestions after it
+        } else if (e.key === 'Escape'){
+          if (isOpen()){ e.preventDefault(); close(); }   // handled: whoever owns the box leaves it open
+          else cancelPending();                           // nothing showing: only the lookup still coming is dropped
+        } else if (e.key === 'Tab'){
+          close();
+        }
+      }
+      function onOutside(e){
+        if (e.target === input || list.contains(e.target)) return;
+        close();
+      }
+      function onMove(e){ if (isOpen() && !(e && e.target === list)) place(); }
+      // A click on a row must not take the focus from the text box.
+      function keepFocus(e){ e.preventDefault(); }
+
+      input.addEventListener('input', schedule);
+      input.addEventListener('keydown', onKeydown);
+      input.addEventListener('blur', close);
+      list.addEventListener('mousedown', keepFocus);
+      document.addEventListener('mousedown', onOutside, true);
+      document.addEventListener('click', onOutside, true);
+      window.addEventListener('resize', onMove);
+      window.addEventListener('scroll', onMove, true);
+      if (window.visualViewport) window.visualViewport.addEventListener('resize', onMove);
+
+      const session = {
+        close: close,
+        // What a text box that is drawn again needs to carry on where this one is: the list as shown, or the
+        // lookup still coming.
+        state: function(){
+          return { query: input.value.trim(), open: isOpen(), cards: cards.slice(), active: active, pending: working };
+        },
+        resume: function(st){
+          if (!st) return;
+          if (st.open && st.cards.length && input.value.trim() === st.query){
+            show(st.cards.slice());
+            if (st.active >= 0) setActive(st.active);
+          } else if (st.pending && foldName(input.value).length >= SUGGEST_MIN_CHARS){
+            lookup(input.value.trim(), ++wanted);   // no waiting: the user already waited
+          }
+        },
+        destroy: function(){
+          suggestSessions.delete(session);
+          close();
+          input.removeEventListener('input', schedule);
+          input.removeEventListener('keydown', onKeydown);
+          input.removeEventListener('blur', close);
+          document.removeEventListener('mousedown', onOutside, true);
+          document.removeEventListener('click', onOutside, true);
+          window.removeEventListener('resize', onMove);
+          window.removeEventListener('scroll', onMove, true);
+          if (window.visualViewport) window.visualViewport.removeEventListener('resize', onMove);
+          list.remove();
+          saved.forEach(function(pair){ if (pair[1] === null) input.removeAttribute(pair[0]); else input.setAttribute(pair[0], pair[1]); });
+          input.removeAttribute('aria-activedescendant');
+        }
+      };
+      suggestSessions.add(session);
+      return session;
+    }
+
+    // Adds the card a suggestion showed (its exact printing, D4) to the next free cell, with the same
+    // messages as adding by name.
+    async function addCardFromCard(card){
+      const images = makeCardImages(card);
+      const label = (card && card.name) || 'card';
+      if (!images.front){ setStatus('Error: No image for ' + label); return false; }
+      const placement = createPlacement();
+      if (!await addImageSrcToNextCell(images.front, images, placement)){ setStatus('Error: Could not place ' + label); return false; }
+      setStatus('Added ' + (images.name || label) + describePlacedPages(placement.pagesUsed));
+      return true;
+    }
+
+    const cardSearchSuggest = attachCardSuggest(cardSearch, {
+      placement: 'below',
+      onPick: function(card){ addCardFromCard(card); cardSearch.select(); }
+    });
+
 
     const SCRYFALL_FRONT_IMAGE_RE = /^https:\/\/cards\.scryfall\.io\/[a-z_]+\/front\/[0-9a-f]\/[0-9a-f]\/([0-9a-f-]{36})\./i;
 
@@ -4595,6 +6002,9 @@
     // Back faces are recognised before names: "Add missing DFC backs" gives them the front's name,
     // and they must not join (and disable ⇄ for) the front's row.
     function deckGroupOf(item, backNames){
+      // A picture with a name works like a searched card: it joins the row of every card with that name.
+      const own = imageNameLabel(item);
+      if (own) return { key: 'card:' + foldName(own), kind: 'card', label: own };
       if (item.type === 'stored') return { key: 'upload:' + (item.copyOf || item.key), kind: 'upload', label: '' };
       const urlKey = imageUrlKey(item.url);
       const isBack = backNames.has(urlKey) || SCRYFALL_BACK_IMAGE_RE.test(item.url);
@@ -4611,6 +6021,19 @@
       return { key: 'link:' + imageUrlKey(item.url), kind: 'link', label: linkedImageLabel(item.url) };
     }
 
+    // The name an upload or linked picture shows in the deck list, or null when it has none.
+    function imageNameLabel(item){
+      return isImageItem(item) && item.nameSource ? nameOrNull(item.name) : null;
+    }
+
+    // The card an item stands for in the art picker: a Scryfall card's name, or the name of one of the
+    // user's own pictures. Null for anything else (a back face with no front, a picture with no name).
+    function artCardName(item){
+      if (!item) return null;
+      if (isImageItem(item)) return imageNameLabel(item);
+      return item.type === 'url' && scryfallIdOf(item) ? nameOrNull(item.name) : null;
+    }
+
     function deckRows(){
       const total = totalPositions();
       const backNames = new Map();
@@ -4619,14 +6042,13 @@
         if (it && it.type === 'url' && typeof it.back === 'string' && it.back) backNames.set(imageUrlKey(it.back), it.name || '');
       }
       const rows = new Map();
-      let uploads = 0;
       for (let p = 0; p < total; p++){
         const it = itemAtPos(p);
         if (!it) continue;
         const g = deckGroupOf(it, backNames);
         let row = rows.get(g.key);
         if (!row){
-          row = { key: g.key, kind: g.kind, label: g.kind === 'upload' ? 'Your image ' + (++uploads) : g.label,
+          row = { key: g.key, kind: g.kind, label: g.label,
                   needsName: !!g.needsName, positions: [], items: [], dfc: false };
           rows.set(g.key, row);
         }
@@ -4634,10 +6056,13 @@
         row.items.push(it);
         if (typeof it.back === 'string' && it.back) row.dfc = true;
       }
+      let uploads = 0;
       return Array.from(rows.values()).map(function(row){
+        if (row.kind === 'upload') row.label = 'Your image ' + (++uploads);
         row.count = row.positions.length;
         row.arts = new Set(row.items.map(function(it){ return it.type === 'url' ? imageUrlKey(it.url) : (it.copyOf || it.key); })).size;
-        row.canPickArt = row.kind === 'card' && !row.needsName && row.items.every(function(it){ return !!scryfallIdOf(it); });
+        row.canPickArt = row.kind === 'card' && !row.needsName && row.items.every(function(it){ return !!artCardName(it); });
+        row.hasPictures = row.items.some(isImageItem);   // the user's own pictures: ✎ can name them
         return row;
       });
     }
@@ -4732,6 +6157,110 @@
       if (cell && typeof cell.focus === 'function') cell.focus();
     }
 
+    /* ===== Naming an upload or a link from the deck list =====
+       The ✎ button of a row with pictures of the user's opens a text box with the card suggestions (R6).
+       Picking a suggestion names the user's pictures in that row (all their copies) as the user (R4), so
+       automatic naming never changes it again; a card row's Scryfall copies keep their names. Typed text
+       is checked against Scryfall's exact names; Enter on an emptied box removes the name; Esc or leaving
+       the box cancels. The box belongs to the row's key and survives the rows being drawn again (a save,
+       a background naming finishing) while it is open. */
+    var deckNameEdit = null;   // { key, session, input, suggest, suggestState, detached, hadFocus, fresh, busy, value, selStart, selEnd }
+    var deckNameSessions = 0;  // each box that is opened is a new session; drawing the rows again keeps it
+
+    function canNameRow(row){
+      return !!row && row.kind !== 'back' && !!row.items && row.items.some(isImageItem);
+    }
+
+    function startDeckNameEdit(key){
+      if (deckNameEdit && deckNameEdit.key === key && deckNameEdit.input){ deckNameEdit.input.focus(); return; }
+      closeDeckNameBox(false);
+      deckNameEdit = { key: key, session: ++deckNameSessions, detached: true, hadFocus: true, fresh: true };
+      renderDeckPanel();
+    }
+
+    // Closes the open name box; the row shows its controls again, and its ✎ gets the keyboard back when
+    // asked (of the row `key`, which a new name may have moved the pictures to).
+    function closeDeckNameBox(focusButton, key){
+      const edit = deckNameEdit;
+      if (!edit) return;
+      deckNameEdit = null;
+      edit.detached = true;
+      if (edit.suggest) edit.suggest.destroy();
+      renderDeckPanel();
+      if (!focusButton) return;
+      const li = Array.from(document.querySelectorAll('#deckList .deck-row')).find(function(el){ return el.dataset.key === (key || edit.key); });
+      const target = li && (li.querySelector('.deck-rename') || li.querySelector('.deck-name'));
+      if (target) target.focus();
+    }
+
+    function openDeckNameBox(li, row, restore){
+      const item = row.items.find(function(it){ return !!imageNameLabel(it); }) || row.items.find(isImageItem);
+      const input = document.createElement('input');
+      input.type = 'text'; input.className = 'deck-name-input';
+      input.placeholder = 'Card name'; input.maxLength = 150;
+      input.setAttribute('aria-label', 'Card name for ' + rowPhrase(row));
+      input.value = typeof restore.value === 'string' ? restore.value : (imageNameLabel(item) || '');
+      const edit = { key: row.key, session: restore.session, input: input, suggest: null, suggestState: restore.suggestState || null,
+        detached: false, hadFocus: !!restore.hadFocus, fresh: !!restore.fresh,
+        busy: !!restore.busy, selStart: restore.selStart, selEnd: restore.selEnd };
+      deckNameEdit = edit;
+      edit.suggest = attachCardSuggest(input, {
+        onPick: function(card){ finishDeckName(edit.key, card && card.name); }
+      });
+      input.addEventListener('keydown', function(e){
+        if (e.defaultPrevented || e.isComposing) return;   // the suggestion list used the key
+        if (e.key === 'Escape'){ e.preventDefault(); e.stopPropagation(); closeDeckNameBox(true); }
+        else if (e.key === 'Enter'){ e.preventDefault(); commitTypedDeckName(edit.key); }
+      });
+      input.addEventListener('blur', function(){
+        if (!edit.detached && deckNameEdit === edit) closeDeckNameBox(false);
+      });
+      li.classList.add('editing');
+      li.insertBefore(input, li.firstChild);
+    }
+
+    // Sets (or, with null, clears) the name of the user's pictures in the row as the user, then closes the
+    // box. The pictures may now be in another row (the one for their new name): the keyboard goes there.
+    function finishDeckName(key, name){
+      const row = deckRowByKey(key);
+      const picture = row && row.items.find(isImageItem);
+      if (!picture || !setRowImageNames(row, name === undefined ? null : name, 'user')){
+        setStatus('Could not name that card');
+        closeDeckNameBox(true);
+        return false;
+      }
+      setStatus(name ? 'Named ' + rowPhrase(row) + ' as ' + name : 'Removed the name ' + row.label);
+      const now = deckRows().find(function(r){ return r.items.indexOf(picture) !== -1; });
+      closeDeckNameBox(true, now ? now.key : key);
+      return true;
+    }
+
+    async function commitTypedDeckName(key){
+      const edit = deckNameEdit;
+      if (!edit || edit.key !== key || edit.busy) return;
+      const session = edit.session;
+      const text = edit.input.value.trim();
+      const row = deckRowByKey(key);
+      if (!row) { closeDeckNameBox(false); return; }
+      if (!text){
+        if (row.items.some(imageNameLabel)) finishDeckName(key, null); else closeDeckNameBox(true);
+        return;
+      }
+      edit.busy = true;
+      let name = null, failed = false;
+      try { name = await lookupCardNameExact(text); }
+      catch(err){ failed = true; console.warn('Could not check a typed card name', err); }
+      // The answer is for this box's session and for this text. A box closed meanwhile (and maybe opened again
+      // on the same row) or text changed since Enter is not what the user is asking for now.
+      const current = deckNameEdit && deckNameEdit.session === session ? deckNameEdit : null;
+      if (!current) return;
+      current.busy = false;
+      if (current.input.value.trim() !== text) return;
+      if (failed){ setStatus('Could not check that name with Scryfall. Try again.'); return; }
+      if (!name){ setStatus('No card is called ' + text + '. Pick one from the list.'); return; }
+      finishDeckName(key, name);
+    }
+
     // False until the saved layout has loaded (init): before that the open panel shows no rows, totals or
     // empty message, so a returning user doesn't see "0 cards" and "Paste a decklist…" flash first.
     var deckPanelReady = false;
@@ -4751,10 +6280,19 @@
       // Keep keyboard focus on the same control of the same row across re-renders.
       const active = document.activeElement;
       const activeRow = active && active.closest ? active.closest('.deck-row') : null;
-      const focusKey = activeRow ? activeRow.dataset.key : null;
-      const focusClass = activeRow ? ['deck-name', 'deck-minus', 'deck-plus', 'deck-art'].find(function(c){ return active.classList.contains(c); }) : null;
+      const inNameBox = !!(active && active.classList && active.classList.contains('deck-name-input'));
+      const focusKey = activeRow && !inNameBox ? activeRow.dataset.key : null;
+      const focusClass = activeRow ? ['deck-name', 'deck-minus', 'deck-plus', 'deck-art', 'deck-rename'].find(function(c){ return active.classList.contains(c); }) : null;
       const focusIndex = activeRow ? Array.prototype.indexOf.call(list.children, activeRow) : -1;
 
+      if (deckNameEdit && deckNameEdit.input && !deckNameEdit.detached){
+        // The rows are drawn again (something changed behind the open box): remember it, then rebuild it.
+        const e = deckNameEdit;
+        e.value = e.input.value; e.hadFocus = document.activeElement === e.input;
+        e.selStart = e.input.selectionStart; e.selEnd = e.input.selectionEnd;
+        e.detached = true;
+        if (e.suggest){ e.suggestState = e.suggest.state(); e.suggest.destroy(); }
+      }
       const rows = deckRows();
       document.getElementById('deckTotals').textContent = deckTotalsText();
       document.getElementById('deckEmpty').hidden = rows.length > 0;
@@ -4800,8 +6338,23 @@
         li.addEventListener('focusin', function(){ highlightDeckRow(row.key); });
         li.addEventListener('focusout', function(e){ if (!li.contains(e.relatedTarget)) clearDeckHighlight(); });
         decorateDeckRow(li, row);
+        if (canNameRow(row) && deckNameEdit && deckNameEdit.detached && deckNameEdit.key === row.key) openDeckNameBox(li, row, deckNameEdit);
         list.appendChild(li);
       });
+      // A name box whose row is gone is dropped; one that is open keeps (or gets) the keyboard.
+      if (deckNameEdit && deckNameEdit.detached) deckNameEdit = null;
+      if (deckNameEdit && deckNameEdit.hadFocus){
+        deckNameEdit.input.focus();
+        if (deckNameEdit.fresh) deckNameEdit.input.select();
+        else if (typeof deckNameEdit.selStart === 'number') deckNameEdit.input.setSelectionRange(deckNameEdit.selStart, deckNameEdit.selEnd);
+        deckNameEdit.fresh = false;
+      }
+      if (deckNameEdit && deckNameEdit.suggestState){
+        // The rebuilt box carries on where the old one was: its list (and highlighted row) or its lookup.
+        const carried = deckNameEdit.suggestState;
+        deckNameEdit.suggestState = null;
+        if (deckNameEdit.hadFocus && deckNameEdit.suggest) deckNameEdit.suggest.resume(carried);
+      }
       if (focusKey){
         // The same control of the same row. If that row is gone (its last copy was removed), the name
         // button of the row now in its place, else the one before it, else Paste decklist: a name button
@@ -4876,7 +6429,8 @@
       return true;
     }
 
-    // Row controls: − and +, and ⇄ (the art picker) on rows of Scryfall cards.
+    // Row controls: − and +, ⇄ (the art picker) on card rows, and ✎ (the name box) on rows with pictures of
+    // the user's: in the ⇄ slot on a picture row with no name, next to ⇄ on a card row.
     function decorateDeckRow(li, row){
       const minus = document.createElement('button');
       minus.type = 'button'; minus.className = 'secondary deck-step deck-minus'; minus.textContent = '−';
@@ -4892,8 +6446,21 @@
         art.type = 'button'; art.className = 'secondary deck-art'; art.textContent = '⇄';
         art.setAttribute('aria-label', 'Choose art for ' + rowPhrase(row));
         art.title = 'Choose art for each copy';
-        art.addEventListener('click', function(){ openArtPicker(row.items[0].name); });
+        art.addEventListener('click', function(){ openArtPicker(artCardName(row.items[0])); });
         li.appendChild(art);
+      }
+      if (canNameRow(row)){
+        const edit = document.createElement('button');
+        edit.type = 'button'; edit.className = 'secondary deck-rename'; edit.textContent = '✎';
+        if (row.kind === 'card'){
+          edit.setAttribute('aria-label', 'Rename your pictures of ' + rowPhrase(row));
+          edit.title = 'Change the name of your pictures in this row';
+        } else {
+          edit.setAttribute('aria-label', 'Name ' + rowPhrase(row));
+          edit.title = 'Name this card';
+        }
+        edit.addEventListener('click', function(){ startDeckNameEdit(row.key); });
+        li.appendChild(edit);
       }
     }
 
@@ -4914,6 +6481,7 @@
       deckListEl.addEventListener('keydown', function(e){
         if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
         if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown' && e.key !== 'Home' && e.key !== 'End') return;
+        if (e.defaultPrevented || (e.target && e.target.tagName === 'INPUT')) return;   // the name box has its own keys
         const active = document.activeElement;
         const li = active && active.closest ? active.closest('.deck-row') : null;
         if (!li || li.parentElement !== deckListEl) return;
@@ -4922,7 +6490,7 @@
         const i = rows.indexOf(li);
         const j = e.key === 'Home' ? 0 : e.key === 'End' ? rows.length - 1 : Math.max(0, Math.min(rows.length - 1, i + (e.key === 'ArrowUp' ? -1 : 1)));
         if (j === i) return;
-        const cls = ['deck-name', 'deck-minus', 'deck-plus', 'deck-art'].find(function(c){ return active.classList.contains(c); });
+        const cls = ['deck-name', 'deck-minus', 'deck-plus', 'deck-art', 'deck-rename'].find(function(c){ return active.classList.contains(c); });
         const target = (cls && rows[j].querySelector('.' + cls)) || rows[j].querySelector('.deck-name');
         if (target) target.focus();
       });
@@ -5005,12 +6573,14 @@
       const copies = [];
       for (let p = 0; p < totalPositions(); p++){
         const it = itemAtPos(p);
-        if (it && it.type === 'url' && nameOrNull(it.name) && foldName(it.name) === want && scryfallIdOf(it)) copies.push({ item: it, assigned: null });
+        const copyName = artCardName(it);
+        if (copyName && foldName(copyName) === want) copies.push({ item: it, assigned: null });
       }
       if (!copies.length){ setStatus('No copies of ' + name + ' to change'); return; }
       const modal = ensureArtModal();
       const start = copies.findIndex(function(c){ return c.item === startItem; });
-      artState = { name: copies[0].item.name, copies: copies, selected: Math.max(0, start), picked: null, printings: [], next: null };
+      const lead = copies.find(function(c){ return !isImageItem(c.item); }) || copies[0];   // a Scryfall copy has the card's own spelling
+      artState = { name: artCardName(lead.item), copies: copies, selected: Math.max(0, start), picked: null, printings: [], next: null };
       modal.querySelector('#artTitle').textContent = 'Choose art: ' + artState.name;
       modal.querySelector('.art-grid').innerHTML = '';
       const more = modal.querySelector('#artMoreBtn');
@@ -5133,9 +6703,15 @@
         const selected = i === artState.selected;
         b.setAttribute('aria-selected', selected ? 'true' : 'false');
         b.tabIndex = selected ? 0 : -1;
-        const src = c.assigned ? cardSmallImage(c.assigned) : scryfallSmallImage(c.item.url);
+        const src = c.assigned ? cardSmallImage(c.assigned) : c.item.type === 'stored' ? (c.item.resolvedSrc || c.item.previewSrc || '') : scryfallSmallImage(c.item.url);
         const img = b.querySelector('img');
-        if (img.getAttribute('src') !== src) img.src = src;
+        if (src && img.getAttribute('src') !== src) img.src = src;
+        if (!src && !c.thumbAsked){
+          // An upload's picture is read from storage the first time it is needed.
+          c.thumbAsked = true;
+          const state = artState;
+          resolveItemSrc(c.item).then(function(url){ if (url && artState === state) refreshArtCopies(); }).catch(function(){});
+        }
         const p = positionOfItem(c.item);
         const parts = ['Copy ' + (i + 1)];
         if (p >= 0) parts.push('page ' + (posToSlot(p).page + 1));
@@ -6405,10 +7981,10 @@
             if (entry.type === 'stored' && entry.key){
               try { await imageStore.getBlob(entry.key, entry.mime || null); }
               catch(_){ missingOwnImages++; continue; }
-              items[j] = createStoredItemFromKey(entry.key, entry.mime || null, entry.copyOf);
+              items[j] = applyImageNameFields(createStoredItemFromKey(entry.key, entry.mime || null, entry.copyOf), entry);
               keptKeys.add(entry.key);
             } else if (entry.type === 'url' && entry.url){
-              items[j] = createUrlItem(entry.url, entry);
+              items[j] = applyImageNameFields(createUrlItem(entry.url, entry), entry);
             }
           } catch(err){
             console.warn('Failed to restore item', err);
@@ -6442,6 +8018,8 @@
       setStatus('Imported deck layout (' + pages.length + ' pages)' + (missingOwnImages
         ? '; ' + missingOwnImages + ' of your own image(s) weren\'t in this file (lightweight exports leave them out)'
         : '') + notes.filter(Boolean).map(function(n){ return '; ' + n; }).join(''));
+      // The imported pictures with no name are read in the background, as they are when the page opens.
+      readNamesOfUnnamedImages().catch(function(err){ console.warn('Reading card names failed', err); });
     }
 
     // True when two blobs hold the same bytes.
@@ -6592,7 +8170,7 @@
       if (item.type === 'stored' && item.key){
         const out = { type: 'stored', key: item.key, mime: item.mime || null };
         if (item.copyOf) out.copyOf = item.copyOf;
-        return out;
+        return Object.assign(out, imageNameFields(item));
       }
       if (item.type === 'url' && item.url){
         const out = { type: 'url', url: item.url };
@@ -6604,7 +8182,7 @@
           out.set = item.set;
           out.collectorNumber = item.collectorNumber || null;
         }
-        return out;
+        return Object.assign(out, imageNameFields(item));
       }
       if (item.url){
         return { type: 'url', url: item.url };
@@ -6654,9 +8232,9 @@
             }
             try{
               if (entry.type === 'stored' && entry.key){
-                items[j] = createStoredItemFromKey(entry.key, entry.mime || null, entry.copyOf);
+                items[j] = applyImageNameFields(createStoredItemFromKey(entry.key, entry.mime || null, entry.copyOf), entry);
               } else if (entry.type === 'url' && entry.url){
-                items[j] = createUrlItem(entry.url, entry);
+                items[j] = applyImageNameFields(createUrlItem(entry.url, entry), entry);
               } else if (entry.src && typeof entry.src === 'string'){
                 if (isDataUrl(entry.src)){
                   items[j] = await createStoredItemFromDataUrl(entry.src);
@@ -7370,12 +8948,12 @@
       cellSection.appendChild(ctxItem('Duplicate to next empty cell', function(){
         duplicateToNextEmpty(model, index);
       }, { disabled: !hasImage }));
-      // Only Scryfall card fronts have other printings to choose from.
+      // Only a card (a Scryfall card's front, or a picture of the user's with a card's name) has printings to choose from.
       const cellItem = model.items[index];
-      const canChangePrinting = !!(cellItem && cellItem.type === 'url' && nameOrNull(cellItem.name) && scryfallIdOf(cellItem));
+      const canChangePrinting = !!artCardName(cellItem);
       cellSection.appendChild(ctxItem('Change printing…', function(){
         const it = model.items[index];
-        if (it && nameOrNull(it.name)) openArtPicker(it.name, it);
+        if (artCardName(it)) openArtPicker(artCardName(it), it);
       }, { disabled: !canChangePrinting }));
       cellSection.appendChild(ctxItem('Clear cell', function(){
         if (!model.items[index]) return;
@@ -7671,6 +9249,10 @@
       loadTuning();
       renderDeckPanel();   // the loaded layout's rows now, not after saveState's delayed refresh
       syncBackPages();
+      // Pictures still without a name (saved layouts too) are read in the background once the page is up.
+      setTimeout(function(){
+        readNamesOfUnnamedImages().catch(function(err){ console.warn('Reading card names failed', err); });
+      }, 1500);
     })();
 
     // Expose for debugging

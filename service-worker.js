@@ -3,7 +3,11 @@
 const SHELL_CACHE = 'mtg-proxy-shell-v4';
 const API_CACHE = 'mtg-proxy-scryfall-api-v1';
 const IMAGE_CACHE = 'mtg-proxy-scryfall-images-v1';
-const KNOWN_CACHES = [SHELL_CACHE, API_CACHE, IMAGE_CACHE];
+// The text recognition library (about 7 MB) is fetched only when a picture needs reading, then kept:
+// its files never change in place (a new version gets a new cache name), so they are served cache first.
+const OCR_CACHE = 'mtg-proxy-ocr-v1';
+const OCR_PATH = '/vendor/tesseract/';
+const KNOWN_CACHES = [SHELL_CACHE, API_CACHE, IMAGE_CACHE, OCR_CACHE];
 
 // Oldest entries are dropped past these limits. Card PNGs are roughly 0.3–1.5 MB each.
 const MAX_IMAGE_ENTRIES = 600;
@@ -25,6 +29,25 @@ self.addEventListener('install', function(event) {
   self.skipWaiting();
 });
 
+// The suggestions under the search box ask Scryfall for cards whose name matches what was typed. Every
+// keystroke makes a different query that is never asked again, so keeping them only fills the cache and
+// pushes out the printings and card lookups that are worth keeping. A printings search (unique=prints) is
+// kept; so is every other call. The app keeps what it needs of the other searches (the token names) itself.
+function isSuggestionSearch(url) {
+  return url.hostname === 'api.scryfall.com' && url.pathname === '/cards/search' &&
+    url.searchParams.get('unique') !== 'prints';
+}
+
+// Suggestion searches that an earlier version of this worker kept are removed.
+function dropSuggestionSearches() {
+  return caches.open(API_CACHE).then(function(cache) {
+    return cache.keys().then(function(keys) {
+      return Promise.all(keys.filter(function(key) { return isSuggestionSearch(new URL(key.url)); })
+                             .map(function(key) { return cache.delete(key); }));
+    });
+  });
+}
+
 self.addEventListener('activate', function(event) {
   event.waitUntil(
     caches.keys().then(function(keys) {
@@ -32,7 +55,9 @@ self.addEventListener('activate', function(event) {
         keys.filter(function(key) { return KNOWN_CACHES.indexOf(key) === -1; })
             .map(function(key) { return caches.delete(key); })
       );
-    }).then(function() { return self.clients.claim(); })
+    }).then(dropSuggestionSearches)
+      .catch(function(err) { console.warn('Service worker clean-up failed', err); })
+      .then(function() { return self.clients.claim(); })
   );
 });
 
@@ -83,6 +108,20 @@ function cacheFirstImage(event) {
   });
 }
 
+function cacheFirstOcr(event) {
+  return caches.open(OCR_CACHE).then(function(cache) {
+    return cache.match(event.request).then(function(cached) {
+      if (cached) return cached;
+      return fetch(event.request).then(function(response) {
+        if (response && response.ok && response.status === 200) {
+          event.waitUntil(putInCache(OCR_CACHE, event.request, response.clone(), 0));
+        }
+        return response;
+      });
+    });
+  });
+}
+
 self.addEventListener('fetch', function(event) {
   const request = event.request;
   if (request.method !== 'GET') return;
@@ -93,8 +132,15 @@ self.addEventListener('fetch', function(event) {
     return;
   }
 
+  if (isSuggestionSearch(url)) return;   // straight to the network, nothing kept
+
   if (url.hostname === 'api.scryfall.com') {
     event.respondWith(networkFirst(event, API_CACHE, request, MAX_API_ENTRIES));
+    return;
+  }
+
+  if (url.origin === self.location.origin && url.pathname.indexOf(OCR_PATH) !== -1) {
+    event.respondWith(cacheFirstOcr(event));
     return;
   }
 
