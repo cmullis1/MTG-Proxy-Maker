@@ -1776,6 +1776,7 @@
     var deckModalRoot = document.getElementById('deckModalRoot');
     var deckModal = null;
     var pasteOpenings = 0;   // how many times the Paste decklist dialog has been opened: an import that ends closes only the opening it began in
+    var pasteAddTo = null;   // { opening, id }: the opening Fix them made, and the deck its lines are for
     var deckText = null;
     var importDeckBtn = null;
     var closeDeckBtn = null;
@@ -1824,7 +1825,10 @@
       var api = { open: open, close: close, isOpen: isOpen, panel: panel, setAlign: function(side){ alignEnd = side === 'end'; } };
       var opened = false, closing = false, lifted = null, inTopLayer = false;
       var marked = opts && opts.expandedOn ? opts.expandedOn : trigger;
-      marked.setAttribute('aria-expanded', 'false');
+      // opts.controlsOnly: that control gets aria-controls alone, no aria-expanded: activating it does something else (a Collection
+      // row's button loads its deck), so it must not read as a disclosure or a menu button.
+      var showState = !(opts && opts.controlsOnly);
+      if (showState) marked.setAttribute('aria-expanded', 'false');
       marked.setAttribute('aria-controls', panel.id);
       panel.hidden = true;
       panel.classList.add('popover-panel');
@@ -1932,7 +1936,7 @@
         if (openPopover && openPopover !== api) openPopover.close(false);
         if (typeof hideDeckPreview === 'function') hideDeckPreview();   // a menu is open: the card preview goes
         panel.hidden = false;
-        marked.setAttribute('aria-expanded', 'true');
+        if (showState) marked.setAttribute('aria-expanded', 'true');
         opened = true;
         openPopover = api;
         // A menu that belongs to a side panel (found now: a row's menu is built before its row is in the panel) is shown in the top layer
@@ -1963,7 +1967,7 @@
         if (lifted){ lifted.classList.remove('menu-open'); lifted = null; }
         if (inTopLayer){ try { panel.hidePopover(); } catch (_) {} inTopLayer = false; }
         panel.hidden = true;
-        marked.setAttribute('aria-expanded', 'false');
+        if (showState) marked.setAttribute('aria-expanded', 'false');
         document.removeEventListener('pointerdown', onDocPointerDown, true);
         document.removeEventListener('keydown', onDocKeyDown, true);
         window.removeEventListener('resize', onResize);
@@ -2801,6 +2805,7 @@
     // came from has left the page meanwhile (closeModal).
     function openModal(m, fallbackFocus){
       ctxHide();
+      if (typeof hideDeckPreview === 'function') hideDeckPreview();   // the Deck card preview does not stay up behind a dialog
       // A menu left open would take the dialog's Escape (and its focus): close it first, so the dialog remembers
       // the menu's button as where focus returns to.
       if (openPopover) openPopover.close(true);
@@ -3033,6 +3038,7 @@
             }
             if (!importDeckBtn) return;
             const scope = deckScope(), opening = pasteOpenings;
+            const addTo = pasteAddTo && pasteAddTo.opening === opening ? pasteAddTo.id : null;
             const linkId = parseMoxfieldLink(text);
             showDeckLinkError(null);
             importDeckBtn.disabled = true;
@@ -3048,7 +3054,7 @@
                 if (result.kind === 'deck') placed = result.placed;
                 else if (result.kind !== 'busy' && result.kind !== 'error' && same()) showDeckLinkError(result.kind, linkId);
               } else {
-                placed = await placeImportedDeck(pasteImportSource(text), scope);
+                placed = await placeImportedDeck(pasteImportSource(text), scope, undefined, { addTo: addTo });
               }
               if (placed){ if (same()) closeModal(deckModal); }
               else if (deckText && same()) deckText.focus();
@@ -7905,7 +7911,9 @@
       if (!deckHeld(scope, 'deck')){ say(STALE_LOOKUP_NOTE); return { stale: true, joined: 0, placed: 0 }; }
       setDeckLoading({ label: 'Placing cards', done: 0, total: cards.length });
       let missing = 0, substituted = 0, failed = 0, handled = 0;
-      const missingCopies = new Map();   // name -> copies not found, in the order they were asked for
+      // The lines not found, in the order they were asked for: 'commander|<line>' or 'main|<line>' -> { line, count, commander }. A
+      // commander line keeps its mark, so Fix them gives it back under a Commander heading.
+      const missingCopies = new Map();
       const list = [];
       // Every line counts once, found or not, so the panel and the bubble both end at n of n.
       const handledOne = function(n){
@@ -7917,7 +7925,12 @@
         const images = normalizeCardImages(found);
         if (!images || !images.front){
           if (lookup.failed.has(c.line)) failed += c.count;
-          else { missing += c.count; missingCopies.set(c.line, (missingCopies.get(c.line) || 0) + c.count); }
+          else {
+            missing += c.count;
+            const commander = c.section === 'commander', key = (commander ? 'commander|' : 'main|') + c.line;
+            const had = missingCopies.get(key);
+            if (had) had.count += c.count; else missingCopies.set(key, { line: c.line, count: c.count, commander: commander });
+          }
           console.warn('No image for', c.line);
           handledOne(c.line);
           continue;
@@ -7939,14 +7952,22 @@
       if (parsed.skipped.sideboard) leftOut.push('Left out ' + countOf(parsed.skipped.sideboard, 'sideboard card', 'sideboard cards') + '.');
       if (parsed.skipped.maybeboard) leftOut.push('Left out ' + countOf(parsed.skipped.maybeboard, 'maybeboard card', 'maybeboard cards') + '.');
       if (missing){
-        // Up to three cards are named; Fix them opens Paste decklist with the missing lines, quantities kept.
-        const named = Array.from(missingCopies.keys());
+        // Up to three cards are named; Fix them opens Paste decklist with the missing lines, quantities kept, and the commander lines
+        // under a Commander heading (the others under Deck). The cards from that dialog go to this deck without the question while it
+        // is still the deck on show: they belong to the import that missed them.
+        const misses = Array.from(missingCopies.values());
+        const named = Array.from(new Set(misses.map(function(m){ return m.line; })));
         const shown = named.slice(0, 3), rest = named.length - shown.length;
         const list3 = rest > 0 ? shown.join(', ') + ' and ' + rest + ' more'
           : shown.length > 1 ? shown.slice(0, -1).join(', ') + ' and ' + shown[shown.length - 1] : shown[0];
-        const fixLines = named.map(function(n){ return missingCopies.get(n) + ' ' + n; }).join('\n');
+        const lineOf = function(m){ return m.count + ' ' + m.line; };
+        const commanders = misses.filter(function(m){ return m.commander; }), others = misses.filter(function(m){ return !m.commander; });
+        const fixLines = (commanders.length
+          ? ['Commander'].concat(commanders.map(lineOf), others.length ? ['Deck'] : [], others.map(lineOf))
+          : others.map(lineOf)).join('\n');
+        const fixFor = scope.id;
         say(countOf(named.length, 'card', 'cards') + ' not found: ' + list3 + describePlacedPages(placed.pages) + '.' + (notes.length ? ' Also: ' + notes.join(', ') + '.' : '') + (leftOut.length ? ' ' + leftOut.join(' ') : ''),
-          { kind: 'err', action: { label: 'Fix them', run: function(){ openPasteDialog(fixLines); } } });
+          { kind: 'err', action: { label: 'Fix them', run: function(){ openPasteDialog(fixLines, { addTo: fixFor }); } } });
       } else if (cards.length && !placed.joined){
         say('No cards were added' + (notes.length ? ': ' + notes.join(', ') : '') + (leftOut.length ? '. ' + leftOut.join(' ') : ''), { kind: 'err' });
       } else {
@@ -8293,7 +8314,9 @@
     // show is filled with it, without asking. Otherwise the question asks: Make a new deck (createDeck, then the tab shows it), Add to the
     // deck on show (with Undo), or Cancel. Resolves true when the cards went in somewhere.
     // `scopeAt`: the deck on show when the import was asked for (a Moxfield link waits for the relay first); else the one on show now.
-    async function placeImportedDeck(src, scopeAt, origin){
+    // opts.addTo (the lines Fix them gave back): the deck they are for. When it is the deck on show they are added to it without the
+    // question; any other deck on show asks as usual.
+    async function placeImportedDeck(src, scopeAt, origin, opts){
       const say = function(m, o){ setStatus(m, originOpts(origin, o)); };
       const scope = scopeAt || deckScope();
       try { await collectionDb.ready; } catch(_){}
@@ -8317,7 +8340,7 @@
       const here = hereId ? await collectionDb.getMeta(hereId) : null;
       const hereName = here ? here.name : 'this deck';
       if (here && here.untouched && !here.deletedAt) return fillImportedDeck(hereId, src, { rename: true, backName: here.name, nameWas: here.name, origin: origin });
-      const how = await askImportPlace(src, hereName);
+      const how = opts && opts.addTo && opts.addTo === hereId ? 'add' : await askImportPlace(src, hereName);
       if (how === 'new'){
         const startState = emptyDeckState();
         if (!sheetsAreDefault(ignores)) startState.deck.sheets = ignores;
@@ -10410,12 +10433,14 @@
         if (target) target.focus();
       });
     }
-    // `text` (a string) fills the box first, as Fix them does with the lines an import could not find.
-    function openPasteDialog(text){
+    // `text` (a string) fills the box first, as Fix them does with the lines an import could not find. opts.addTo (Fix them): the deck
+    // those lines are for. A list imported from this opening goes into it without the question while it is the deck on show.
+    function openPasteDialog(text, opts){
       const modal = ensureDeckModal();
       if (typeof text === 'string' && deckText) deckText.value = text;
       syncSheetsControls();
       pasteOpenings++;
+      pasteAddTo = typeof text === 'string' && opts && opts.addTo ? { opening: pasteOpenings, id: opts.addTo } : null;
       openModal(modal);
       if (deckText){ deckText.focus(); }
     }
@@ -14729,7 +14754,8 @@
       const recIdentity = identityFactOf(rec.identity);
       if (recIdentity !== null) open.dataset.identity = recIdentity;
       open.setAttribute('aria-label', collectionOpenLabel(rec.name, recIdentity === null ? undefined : recIdentity, rec.cardCount || 0, false));
-      open.setAttribute('aria-haspopup', 'menu');
+      // Activating it loads the deck, so it is a plain button, not a menu button (no aria-haspopup or aria-expanded): aria-controls
+      // ties it to its menu, and the hint says how to open that.
       open.setAttribute('aria-describedby', 'collectionRowHint');
       let thumb;
       if (rec.thumb){
@@ -14816,7 +14842,7 @@
         menu.appendChild(item);
       });
       li.appendChild(menu);
-      li.collectionMenu = { anchor: anchor, pop: wirePopover(anchor, menu, { restoreTo: function(){ return open; }, expandedOn: open }) };
+      li.collectionMenu = { anchor: anchor, pop: wirePopover(anchor, menu, { restoreTo: function(){ return open; }, expandedOn: open, controlsOnly: true }) };
       menu.addEventListener('contextmenu', function(e){ e.preventDefault(); e.stopPropagation(); });
 
       // Right-click: the row's menu at the pointer, and not the page's own or the browser's. The Menu key and Shift+F10 open it at the
@@ -14893,9 +14919,12 @@
     }
 
     // The menu hangs at a fixed place on the screen: when the list scrolls, the row it is for moves away from it, and it closes.
-    document.getElementById('collectionPanel').addEventListener('scroll', function(){
+    // A menu taller than its room (a short window) scrolls itself as focus moves down to Delete: that scroll is the menu's own, and it stays.
+    document.getElementById('collectionPanel').addEventListener('scroll', function(e){
       const list = document.getElementById('collectionList');
-      if (openPopover && openPopover.panel && list && list.contains(openPopover.panel)) closeOpenPopover();
+      if (!openPopover || !openPopover.panel || !list || !list.contains(openPopover.panel)) return;
+      if (e.target instanceof Node && openPopover.panel.contains(e.target)) return;
+      closeOpenPopover();
     }, true);
 
     // One Collection action at a time; nothing it throws gets past here.
