@@ -1,0 +1,6 @@
+{
+  "name": "mtg-proxy-relay",
+  "private": true,
+  "type": "module",
+  "main": "worker.test.mjs"
+}

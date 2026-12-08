@@ -1,23 +1,27 @@
 // Bump SHELL_CACHE when the precached file list changes. The app page itself is always
 // fetched network-first, so normal releases reach users without a bump.
-const SHELL_CACHE = 'mtg-proxy-shell-v4';
+const SHELL_CACHE = 'mtg-proxy-shell-v10';
 const API_CACHE = 'mtg-proxy-scryfall-api-v1';
 const IMAGE_CACHE = 'mtg-proxy-scryfall-images-v1';
 // The text recognition library (about 7 MB) is fetched only when a picture needs reading, then kept:
 // its files never change in place (a new version gets a new cache name), so they are served cache first.
 const OCR_CACHE = 'mtg-proxy-ocr-v1';
 const OCR_PATH = '/vendor/tesseract/';
+// The mana symbols are built into the app, so nothing is kept for them; activating removes the cache an older worker kept them in.
 const KNOWN_CACHES = [SHELL_CACHE, API_CACHE, IMAGE_CACHE, OCR_CACHE];
 
-// Oldest entries are dropped past these limits. Card PNGs are roughly 0.3–1.5 MB each.
-const MAX_IMAGE_ENTRIES = 600;
+// Oldest entries are dropped past these limits. Card PNGs are roughly 0.3–1.5 MB each. The image limit counts entries, not cards: a card
+// seen as a quick preview and then as its full picture is two, so 1200 is about 600 cards.
+const MAX_IMAGE_ENTRIES = 1200;
 const MAX_API_ENTRIES = 2000;
 
 const APP_SHELL = [
   './MTG Proxy Maker.html',
   './manifest.json',
   './card-back.jpg',
-  './vendor/jspdf.umd.min.js'
+  './vendor/jspdf.umd.min.js',
+  './vendor/fonts/InstrumentSans.ttf',
+  './vendor/fonts/OFL.txt'
 ];
 
 self.addEventListener('install', function(event) {
