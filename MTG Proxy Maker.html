@@ -19389,5 +19389,17 @@
       }
     })();
   </script>
+  <script>
+    // Visitor counts (Cloudflare Web Analytics: no cookies, nothing about the deck is sent). Only the hosted
+    // site counts, so local copies, opened files and test runs never report a visit.
+    (function(){
+      if (location.hostname !== 'cmullis1.github.io') return;
+      var s = document.createElement('script');
+      s.type = 'module';
+      s.src = 'https://static.cloudflareinsights.com/beacon.min.js';
+      s.setAttribute('data-cf-beacon', JSON.stringify({ token: 'a1bd78630f1d48709f7c339cc6fd2dba' }));
+      document.body.appendChild(s);
+    })();
+  </script>
 </body>
 </html>
